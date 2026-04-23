@@ -37,7 +37,7 @@ async function reservePort() {
       return new Response('ok')
     },
     port: 0,
-    hostname: '0.0.0.0',
+    hostname: '127.0.0.1',
   })
   const port = server.port
 
@@ -51,7 +51,7 @@ async function createBlockerServer() {
       return new Response('blocked')
     },
     port: 0,
-    hostname: '0.0.0.0',
+    hostname: '127.0.0.1',
   })
   const port = server.port
 
@@ -67,7 +67,7 @@ async function spawnApp(port) {
     [
       shell,
       '-lc',
-      `exec env PORT=${port} bun run src/index.js > ${JSON.stringify(logPath)} 2>&1`,
+      `exec env HOST=127.0.0.1 NODE_ENV=test PORT=${port} bun run src/index.js > ${JSON.stringify(logPath)} 2>&1`,
     ],
     {
       cwd: repoRoot,

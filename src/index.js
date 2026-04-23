@@ -1,5 +1,6 @@
 import { createApp } from './app.js'
 import { loadEnv } from './lib/env.js'
+
 function logServerStarted(env, server) {
   console.log(
     JSON.stringify({
@@ -12,9 +13,26 @@ function logServerStarted(env, server) {
   )
 }
 
+function logServerStartFailed(env, error) {
+  const errorCode = error?.code ?? 'UNKNOWN'
+  const message = errorCode === 'EADDRINUSE' ? '端口已被占用' : error?.message ?? '服务器启动失败'
+
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      message: 'server_start_failed',
+      code: errorCode,
+      port: env.port,
+      host: env.host,
+      detail: message,
+    })
+  )
+}
+
 async function main() {
   const env = loadEnv()
   const app = createApp(env)
+
   try {
     const server = Bun.serve({
       fetch: app.fetch,
@@ -24,7 +42,7 @@ async function main() {
 
     logServerStarted(env, server)
   } catch (error) {
-    console.error(error)
+    logServerStartFailed(env, error)
     process.exit(1)
   }
 }
