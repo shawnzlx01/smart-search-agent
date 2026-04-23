@@ -4,7 +4,7 @@
 `src/index.js` is the Bun entrypoint: it loads environment values and starts the server. `src/app.js` composes the Hono app, middleware, CORS, and error handling. Keep route handlers in `src/routes/`, request-wide concerns in `src/middlewares/`, and config helpers in `src/lib/`. Current examples are `src/routes/api.js`, `src/middlewares/request-context.js`, and `src/lib/env.js`. Planning artifacts live under `docs/superpowers/`. Use `.env.example` as the source of supported local settings.
 
 ## Build, Test, and Development Commands
-Run `bun install` after dependency changes to refresh `bun.lock`. Use `bun run dev` for local development with hot reload and `bun run start` for a normal boot. There is no build step yet because the service runs directly on Bun. For a quick smoke test, start the app and run `curl http://127.0.0.1:3000/api/ping`.
+Run `bun install` after dependency changes to refresh `bun.lock`. Use `bun run dev` for local development with hot reload and `bun run start` for a normal boot. There is no build step yet because the service runs directly on Bun.
 
 ## Coding Style & Naming Conventions
 Follow the existing JavaScript style: ES modules, 2-space indentation, single quotes, no semicolons, and explicit `.js` import paths. Prefer small modules and named exports. Use `createXRouter` for route factories, camelCase for functions and variables, `DEFAULT_*` for constants, and kebab-case for filenames such as `request-context.js`. Keep handlers JSON-first and preserve `requestId` in logs and API responses when applicable.

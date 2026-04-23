@@ -1,5 +1,6 @@
 import { join } from 'node:path'
 import { createTaskStore } from '../lib/task-store.js'
+import { createWikiCompiler } from '../lib/wiki-compiler.js'
 import { createWorkflowRunner } from '../agents/workflow.js'
 
 function buildDefaultDataDir() {
@@ -8,8 +9,15 @@ function buildDefaultDataDir() {
 
 export function createSearchService({
   dataDir = buildDefaultDataDir(),
-  taskStore = createTaskStore({ dataDir }),
-  workflowRunner = createWorkflowRunner({ taskStore }),
+  publicBaseUrl,
+  wikiCompileTimeoutMs,
+  taskStore = createTaskStore({ dataDir, publicBaseUrl }),
+  createWikiCompilerImpl = createWikiCompiler,
+  createWorkflowRunnerImpl = createWorkflowRunner,
+  workflowRunner = createWorkflowRunnerImpl({
+    taskStore,
+    wikiCompiler: createWikiCompilerImpl({ timeoutMs: wikiCompileTimeoutMs }),
+  }),
   scheduleTask = queueMicrotask,
 } = {}) {
   async function createTask({ query, requestId }) {

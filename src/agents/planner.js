@@ -85,6 +85,9 @@ function buildPlannerSystemPrompt() {
 - 维度覆盖：keywords 数量按用户明确提出的维度生成，不要随意补充无关维度。
 - 禁止整句回填：不要把原始整句 query 直接复制到 keywords 中。
 - 来源合法性：sourceKey 必须来自 availableSources。
+- 来源匹配：有精确来源时必须优先使用，例如论文优先使用 arxiv.search/cnki.search，视频优先使用 youtube.search。
+- best-effort 覆盖：如果某个信息维度没有完美来源，也要用 availableSources 中最接近的来源和明确关键词做尽力检索，不要因为缺少完美来源就放弃某个维度。
+- 降级规划：替代来源的 keywords 必须保留原始维度意图，例如论文维度仍使用 arXiv、paper、conference、论文、研究论文等词。
 - 反馈优先：如果提供了 feedback，必须优先修正 feedback 指出的问题。
 
 ### 输出格式

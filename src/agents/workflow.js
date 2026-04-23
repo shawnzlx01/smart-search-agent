@@ -4,6 +4,7 @@ import { createPlannerAgent } from './planner.js'
 import { createEvaluatorAgent } from './evaluator.js'
 import { createCommandExecutor } from '../lib/command-executor.js'
 import { createSourceCatalog } from '../lib/source-catalog.js'
+import { createWikiCompiler } from '../lib/wiki-compiler.js'
 
 const workflowStateSchema = new StateSchema({
   taskId: z.string(),
@@ -20,6 +21,7 @@ const workflowStateSchema = new StateSchema({
   discoveryCandidates: z.array(z.any()).default(() => []),
   detailCommands: z.array(z.any()).default(() => []),
   detailRuns: z.array(z.any()).default(() => []),
+  items: z.array(z.any()).default(() => []),
   itemIndex: z.array(z.any()).default(() => []),
   errors: z.array(z.any()).default(() => []),
   finalStatus: z.string().default('queued'),
@@ -252,6 +254,14 @@ function summarizeItems(items, finalStatus) {
   }
 }
 
+function summarizeWiki(manifest) {
+  return {
+    pageCount: manifest?.pageCount ?? 0,
+    indexUrl: manifest?.entryPage?.publicUrl ?? null,
+    overviewUrl: manifest?.overviewPage?.publicUrl ?? null,
+  }
+}
+
 async function runWithConcurrency(items, limit, worker) {
   const results = new Array(items.length)
   let cursor = 0
@@ -278,6 +288,7 @@ export function createWorkflowRunner({
   planner = createPlannerAgent({ sourceCatalog }),
   evaluator = createEvaluatorAgent({ sourceCatalog }),
   commandExecutor = createCommandExecutor(),
+  wikiCompiler = createWikiCompiler(),
   targetItemCount = 100,
   discoveryConcurrency = 3,
   detailConcurrency = 2,
@@ -412,6 +423,8 @@ export function createWorkflowRunner({
         query: state.query,
         plan: state.activePlan,
         attempt,
+        taskId: state.taskId,
+        requestId: state.requestId,
       })
       const nextEvaluationAttempts = [...state.evaluationAttempts, { attempt, ...evaluation }]
       const nextRetryCount = evaluation.isMatch ? state.retryCount : state.retryCount + 1
@@ -775,11 +788,13 @@ export function createWorkflowRunner({
     await markNodeFinished(state.taskId, {
       node: 'runDetail',
       status: 'completed',
-      phase: finalStatus,
-      taskStatus: finalStatus,
+      phase: items.length === 0 ? 'failed' : 'compiling_wiki',
+      taskStatus: items.length === 0 ? 'failed' : 'compiling_wiki',
       summary: summarizeItems(items, finalStatus),
       mutate(taskRecord, finishedAt) {
-        taskRecord.finishedAt = finishedAt
+        if (items.length === 0) {
+          taskRecord.finishedAt = finishedAt
+        }
         taskRecord.detailCommands = detailRuns
         taskRecord.itemIndex = mergeItemIndex(items)
         taskRecord.errors = errors
@@ -801,9 +816,129 @@ export function createWorkflowRunner({
 
     return {
       detailRuns,
+      items,
       itemIndex: mergeItemIndex(items),
       errors,
       finalStatus,
+    }
+  }
+
+  async function compileWikiNode(state) {
+    logWorkflowInfo({
+      message: 'workflow_node_started',
+      taskId: state.taskId,
+      requestId: state.requestId,
+      node: 'compileWiki',
+      itemCount: state.items.length,
+    })
+    await markNodeStarted(state.taskId, {
+      node: 'compileWiki',
+      phase: 'compiling_wiki',
+      status: 'compiling_wiki',
+    })
+
+    if (!Array.isArray(state.items) || state.items.length === 0) {
+      await markNodeFinished(state.taskId, {
+        node: 'compileWiki',
+        status: 'completed',
+        phase: state.finalStatus,
+        taskStatus: state.finalStatus,
+        summary: summarizeWiki(null),
+        mutate(taskRecord, finishedAt) {
+          taskRecord.finishedAt = finishedAt
+        },
+      })
+
+      logWorkflowInfo({
+        message: 'workflow_node_completed',
+        taskId: state.taskId,
+        requestId: state.requestId,
+        node: 'compileWiki',
+        output: summarizeWiki(null),
+      })
+
+      return {
+        finalStatus: state.finalStatus,
+        errors: state.errors,
+        itemIndex: state.itemIndex,
+      }
+    }
+
+    try {
+      const wikiArtifacts = await wikiCompiler.compile({
+        query: state.query,
+        items: state.items,
+        plan: state.activePlan,
+      })
+      const manifest = await taskStore.writeWikiArtifacts(state.taskId, wikiArtifacts)
+
+      await markNodeFinished(state.taskId, {
+        node: 'compileWiki',
+        status: 'completed',
+        phase: state.finalStatus,
+        taskStatus: state.finalStatus,
+        summary: summarizeWiki(manifest),
+        mutate(taskRecord, finishedAt) {
+          taskRecord.finishedAt = finishedAt
+        },
+      })
+
+      logWorkflowInfo({
+        message: 'workflow_node_completed',
+        taskId: state.taskId,
+        requestId: state.requestId,
+        node: 'compileWiki',
+        output: summarizeWiki(manifest),
+      })
+
+      return {
+        finalStatus: state.finalStatus,
+        errors: state.errors,
+        itemIndex: state.itemIndex,
+      }
+    } catch (error) {
+      const wikiError = createErrorEntry({
+        code: 'WIKI_COMPILE_FAILED',
+        message: error?.message ?? 'Wiki compilation failed',
+      })
+      const errors = [...state.errors, wikiError]
+      const finalStatus = state.finalStatus === 'failed' ? 'failed' : 'completed_with_errors'
+
+      await markNodeFinished(state.taskId, {
+        node: 'compileWiki',
+        status: 'failed',
+        phase: finalStatus,
+        taskStatus: finalStatus,
+        summary: {
+          pageCount: 0,
+          indexUrl: null,
+          errorCode: wikiError.code,
+        },
+        errorCode: wikiError.code,
+        errorMessage: wikiError.message,
+        mutate(taskRecord, finishedAt) {
+          taskRecord.finishedAt = finishedAt
+          taskRecord.errors = errors
+        },
+      })
+
+      logWorkflowError({
+        message: 'workflow_node_completed',
+        taskId: state.taskId,
+        requestId: state.requestId,
+        node: 'compileWiki',
+        output: {
+          finalStatus,
+          errorCode: wikiError.code,
+          errorMessage: wikiError.message,
+        },
+      })
+
+      return {
+        finalStatus,
+        errors,
+        itemIndex: state.itemIndex,
+      }
     }
   }
 
@@ -887,6 +1022,7 @@ export function createWorkflowRunner({
     .addNode('runDiscovery', runDiscoveryNode)
     .addNode('buildDetailCommands', buildDetailCommandsNode)
     .addNode('runDetail', runDetailNode)
+    .addNode('compileWiki', compileWikiNode)
     .addNode('failTask', failTaskNode)
     .addEdge(START, 'planner')
     .addEdge('planner', 'evaluator')
@@ -898,7 +1034,8 @@ export function createWorkflowRunner({
     .addEdge('buildDiscoveryCommands', 'runDiscovery')
     .addEdge('runDiscovery', 'buildDetailCommands')
     .addEdge('buildDetailCommands', 'runDetail')
-    .addEdge('runDetail', END)
+    .addEdge('runDetail', 'compileWiki')
+    .addEdge('compileWiki', END)
     .addEdge('failTask', END)
     .compile()
 
@@ -929,6 +1066,7 @@ export function createWorkflowRunner({
         activePlan: taskRecord.activePlan,
         discoveryCommands: taskRecord.discoveryCommands,
         detailCommands: taskRecord.detailCommands,
+        items: [],
         itemIndex: taskRecord.itemIndex,
         errors: taskRecord.errors,
       })

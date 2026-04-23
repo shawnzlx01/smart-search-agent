@@ -5,8 +5,38 @@ function createTestConfig() {
   return {
     corsOrigin: '*',
     nodeEnv: 'test',
+    dataDir: 'data',
+    publicBaseUrl: 'https://smart-search.local',
   }
 }
+
+test('GET /health and /api/ping are not exposed', async () => {
+  const searchService = {
+    async createTask() {
+      throw new Error('not used')
+    },
+    async getTask() {
+      throw new Error('not used')
+    },
+  }
+  const app = createApp(createTestConfig(), { searchService })
+
+  for (const path of ['/health', '/api/ping']) {
+    const response = await app.request(`http://localhost${path}`, {
+      headers: {
+        'X-Request-Id': `req_no_${path.replaceAll('/', '_')}`,
+      },
+    })
+    const body = await response.json()
+
+    expect(response.status).toBe(404)
+    expect(body).toEqual({
+      code: 404,
+      message: 'NOT_FOUND',
+      requestId: `req_no_${path.replaceAll('/', '_')}`,
+    })
+  }
+})
 
 test('POST /api/search creates a task and returns a poll url', async () => {
   const searchService = {
@@ -184,6 +214,33 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
           },
         ],
         itemIndex: [],
+        wiki: {
+          indexUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
+          overviewUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/overview.md',
+          pageCount: 2,
+          pages: [
+            {
+              title: 'Index',
+              pageType: 'index',
+              url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
+            },
+            {
+              title: 'Overview',
+              pageType: 'overview',
+              url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/overview.md',
+            },
+          ],
+        },
+        raw: {
+          pages: [
+            {
+              platform: '36kr',
+              fileType: 'markdown',
+              url: 'https://smart-search.local/data/tasks/task_demo_001/36kr/demo.md',
+            },
+          ],
+        },
+        wikiCompileError: null,
       }
     },
   }
@@ -232,6 +289,33 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
       },
     ],
     itemIndex: [],
+    wiki: {
+      indexUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
+      overviewUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/overview.md',
+      pageCount: 2,
+      pages: [
+        {
+          title: 'Index',
+          pageType: 'index',
+          url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
+        },
+        {
+          title: 'Overview',
+          pageType: 'overview',
+          url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/overview.md',
+        },
+      ],
+    },
+    raw: {
+      pages: [
+        {
+          platform: '36kr',
+          fileType: 'markdown',
+          url: 'https://smart-search.local/data/tasks/task_demo_001/36kr/demo.md',
+        },
+      ],
+    },
+    wikiCompileError: null,
     requestId: 'req_search_detail',
   })
 })

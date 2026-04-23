@@ -73,3 +73,36 @@ test('getTask returns null for a missing task', async () => {
     expect(task).toBeNull()
   })
 })
+
+test('createSearchService wires wiki compile timeout into the workflow runner factory', async () => {
+  await withTempDir(async (dataDir) => {
+    const taskStore = createTaskStore({ dataDir })
+    const createWikiCompilerCalls = []
+    const createWorkflowRunnerCalls = []
+    const workflowRunner = {
+      async runTask() {},
+    }
+
+    const searchService = createSearchService({
+      taskStore,
+      wikiCompileTimeoutMs: 900000,
+      createWikiCompilerImpl(options) {
+        createWikiCompilerCalls.push(options)
+        return { compile: async () => ({ evidence: [], pages: [] }) }
+      },
+      createWorkflowRunnerImpl(options) {
+        createWorkflowRunnerCalls.push(options)
+        return workflowRunner
+      },
+    })
+
+    expect(searchService.workflowRunner).toBe(workflowRunner)
+    expect(createWikiCompilerCalls).toEqual([{ timeoutMs: 900000 }])
+    expect(createWorkflowRunnerCalls).toEqual([
+      expect.objectContaining({
+        taskStore,
+        wikiCompiler: expect.any(Object),
+      }),
+    ])
+  })
+})

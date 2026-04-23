@@ -1,5 +1,5 @@
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, extname, join, sep } from 'node:path'
 
 const DEFAULT_PROGRESS = {
   phase: 'queued',
@@ -9,6 +9,9 @@ const DEFAULT_PROGRESS = {
   detailDone: 0,
   itemCount: 0,
 }
+
+const DEFAULT_PUBLIC_BASE_URL = 'http://127.0.0.1:3000'
+const DEFAULT_PUBLIC_TASKS_PATH = '/data/tasks'
 
 function cloneProgress(progress = {}) {
   return {
@@ -86,6 +89,30 @@ function normalizePlatformName(value) {
   return sanitizeFileSegment(value, 'unknown')
 }
 
+function normalizePublicBaseUrl(value) {
+  const normalized = String(value ?? '').trim().replace(/\/+$/g, '')
+
+  return normalized || DEFAULT_PUBLIC_BASE_URL
+}
+
+function normalizePublicTasksPath(value) {
+  const normalized = String(value ?? '').trim().replace(/\/+$/g, '')
+
+  if (!normalized) {
+    return DEFAULT_PUBLIC_TASKS_PATH
+  }
+
+  return normalized.startsWith('/') ? normalized : `/${normalized}`
+}
+
+function encodeUrlPath(path) {
+  return String(path ?? '')
+    .split('/')
+    .filter(Boolean)
+    .map((segment) => encodeURIComponent(segment))
+    .join('/')
+}
+
 function pickMarkdownContent(item) {
   const candidates = [item.transcript, item.articleContent, item.snippet]
 
@@ -126,12 +153,17 @@ function renderItemMarkdown(item) {
 
 export function createTaskStore({
   dataDir,
+  publicBaseUrl = DEFAULT_PUBLIC_BASE_URL,
+  publicTasksPath = DEFAULT_PUBLIC_TASKS_PATH,
   now = () => new Date().toISOString(),
   generateTaskId = () => `task_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
 } = {}) {
   if (!dataDir) {
     throw new Error('TASK_STORE_DATA_DIR_REQUIRED')
   }
+
+  const normalizedPublicBaseUrl = normalizePublicBaseUrl(publicBaseUrl)
+  const normalizedPublicTasksPath = normalizePublicTasksPath(publicTasksPath)
 
   function getTasksDir() {
     return join(dataDir, 'tasks')
@@ -151,6 +183,22 @@ export function createTaskStore({
 
   function getPlatformPhasePath(taskId, source, phase) {
     return join(getPlatformDir(taskId, source), `${phase}.json`)
+  }
+
+  function getWikiDir(taskId) {
+    return join(getTaskDir(taskId), 'wiki')
+  }
+
+  function getWikiPath(taskId, relativePath) {
+    return join(getWikiDir(taskId), relativePath)
+  }
+
+  function buildPublicUrl(taskId, relativePath) {
+    const encodedTaskId = encodeURIComponent(taskId)
+    const encodedRelativePath = encodeUrlPath(relativePath)
+    const suffix = encodedRelativePath ? `/${encodedRelativePath}` : ''
+
+    return `${normalizedPublicBaseUrl}${normalizedPublicTasksPath}/${encodedTaskId}${suffix}`
   }
 
   async function ensureTaskDirectory(taskId) {
@@ -297,6 +345,93 @@ export function createTaskStore({
     })
   }
 
+  async function writeWikiArtifacts(taskId, wikiArtifacts) {
+    const pages = Array.isArray(wikiArtifacts?.pages) ? wikiArtifacts.pages : []
+    const evidence = Array.isArray(wikiArtifacts?.evidence) ? wikiArtifacts.evidence : []
+
+    for (const page of pages) {
+      await writeText(getWikiPath(taskId, page.relativePath), page.content)
+    }
+
+    await writeJson(getWikiPath(taskId, 'evidence.json'), evidence)
+
+    const manifestPages = pages.map((page) => ({
+      title: page.title,
+      pageType: page.pageType,
+      summary: page.summary,
+      relativePath: `wiki/${page.relativePath}`,
+      publicUrl: buildPublicUrl(taskId, `wiki/${page.relativePath}`),
+    }))
+    const entryPage =
+      manifestPages.find((page) => page.pageType === 'index') ?? manifestPages[0] ?? null
+    const overviewPage =
+      manifestPages.find((page) => page.pageType === 'overview') ?? null
+    const manifest = {
+      taskId,
+      entryPage,
+      overviewPage,
+      pageCount: manifestPages.length,
+      pages: manifestPages,
+    }
+
+    await writeJson(getWikiPath(taskId, 'manifest.json'), manifest)
+
+    return manifest
+  }
+
+  async function readWikiManifest(taskId) {
+    try {
+      return await readJson(getWikiPath(taskId, 'manifest.json'))
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        return null
+      }
+
+      throw error
+    }
+  }
+
+  async function listRawPages(taskId) {
+    async function walk(relativeDir = '') {
+      const dirPath = relativeDir ? join(getTaskDir(taskId), relativeDir) : getTaskDir(taskId)
+      const entries = await readdir(dirPath, { withFileTypes: true })
+      const files = []
+
+      for (const entry of entries) {
+        const relativePath = relativeDir ? join(relativeDir, entry.name) : entry.name
+
+        if (entry.name === 'task.json' || relativePath === 'wiki' || relativePath.startsWith(`wiki${sep}`)) {
+          continue
+        }
+
+        if (entry.isDirectory()) {
+          files.push(...(await walk(relativePath)))
+          continue
+        }
+
+        files.push(relativePath)
+      }
+
+      return files
+    }
+
+    const files = await walk()
+
+    return files
+      .filter((relativePath) => ['.md', '.json'].includes(extname(relativePath)))
+      .sort()
+      .map((relativePath) => {
+        const [platform = 'unknown'] = relativePath.split(sep)
+        const extension = extname(relativePath)
+
+        return {
+          platform,
+          fileType: extension === '.md' ? 'markdown' : 'json',
+          url: buildPublicUrl(taskId, relativePath.split(sep).join('/')),
+        }
+      })
+  }
+
   async function getTaskSummary(taskId) {
     const taskRecord = await getTask(taskId)
 
@@ -323,6 +458,10 @@ export function createTaskStore({
       return null
     }
 
+    const manifest = await readWikiManifest(taskId)
+    const wikiCompileError =
+      [...taskRecord.errors].reverse().find((entry) => entry.code === 'WIKI_COMPILE_FAILED') ?? null
+
     return {
       ...taskRecord,
       progress: cloneProgress(taskRecord.progress),
@@ -332,6 +471,22 @@ export function createTaskStore({
       planSummary: buildPlanSummary(taskRecord),
       errorCount: taskRecord.errors.length,
       itemCount: taskRecord.itemIndex.length,
+      wiki: {
+        indexUrl: manifest?.entryPage?.publicUrl ?? null,
+        overviewUrl: manifest?.overviewPage?.publicUrl ?? null,
+        pageCount: manifest?.pageCount ?? 0,
+        pages: Array.isArray(manifest?.pages)
+          ? manifest.pages.map((page) => ({
+              title: page.title,
+              pageType: page.pageType,
+              url: page.publicUrl,
+            }))
+          : [],
+      },
+      raw: {
+        pages: await listRawPages(taskId),
+      },
+      wikiCompileError,
     }
   }
 
@@ -341,9 +496,11 @@ export function createTaskStore({
     getTask,
     getTaskDetail,
     getTaskDir,
+    getWikiDir,
     getTaskSummary,
     getTaskPath,
     updateTask,
+    writeWikiArtifacts,
     writeItems,
     writePhaseCommands,
   }

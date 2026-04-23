@@ -136,6 +136,26 @@ function extractXiaohongshuNoteId(url) {
   return match?.[1] ?? null
 }
 
+function extractArxivPaperId(value) {
+  const source = String(value ?? '').trim()
+  const match = source.match(/(?:arxiv\.org\/abs\/)?([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)/i)
+  return match?.[1] ?? null
+}
+
+function firstObjectPayload(text) {
+  const payload = parseJsonOutput(text)
+
+  if (Array.isArray(payload)) {
+    return payload[0] ?? {}
+  }
+
+  return payload ?? {}
+}
+
+function clampArxivLimit(discoveryLimit) {
+  return String(Math.min(Number(discoveryLimit) || 10, 25))
+}
+
 function buildCatalogEntries() {
   return [
     {
@@ -289,6 +309,103 @@ function buildCatalogEntries() {
           detailCommandIds: detailRuns.map((detailRun) => detailRun.commandId),
           detailStatus:
             transcriptDetail.transcript || videoDetail.description ? 'succeeded' : 'missing',
+          rawRefs: {
+            candidate: candidate.raw,
+          },
+        }
+      },
+    },
+    {
+      sourceKey: 'arxiv.search',
+      source: 'arxiv',
+      description: 'arXiv 学术论文搜索',
+      contentType: 'paper',
+      supportsDetail: true,
+      buildDiscoveryCommands({ keywords, discoveryLimit }) {
+        return keywords.map((keyword) =>
+          buildDiscoveryCommand({
+            source: 'arxiv',
+            sourceKey: 'arxiv.search',
+            keyword,
+            contentType: 'paper',
+            argv: [
+              'opencli',
+              'arxiv',
+              'search',
+              keyword,
+              '--limit',
+              clampArxivLimit(discoveryLimit),
+              '-f',
+              'json',
+            ],
+          })
+        )
+      },
+      parseDiscoveryOutput(commandRun) {
+        const rows = parseJsonOutput(commandRun.stdout)
+
+        return Array.isArray(rows)
+          ? rows.map((row) => {
+              const paperId = row.id ?? extractArxivPaperId(row.url)
+              const url = row.url ?? (paperId ? `https://arxiv.org/abs/${paperId}` : null)
+
+              return {
+                candidateId: `cand_${crypto.randomUUID().slice(0, 8)}`,
+                source: 'arxiv',
+                sourceKey: commandRun.sourceKey,
+                contentType: 'paper',
+                title: row.title,
+                url,
+                snippet: row.authors ?? null,
+                rank: row.rank ?? null,
+                publishedAt: row.published ?? null,
+                dedupeKey: url ?? paperId ?? row.title,
+                discoveryCommandId: commandRun.commandId,
+                raw: row,
+              }
+            })
+          : []
+      },
+      buildDetailCommands(candidate) {
+        const paperId = candidate.raw?.id ?? extractArxivPaperId(candidate.url)
+
+        if (!paperId) {
+          return []
+        }
+
+        return [
+          buildDetailCommand({
+            source: 'arxiv',
+            sourceKey: 'arxiv.paper',
+            candidateId: candidate.candidateId,
+            targetRef: paperId,
+            contentType: 'paper',
+            argv: ['opencli', 'arxiv', 'paper', paperId, '-f', 'json'],
+          }),
+        ]
+      },
+      normalizeItem({ taskId, candidate, detailRuns, createItemId }) {
+        const detail = detailRuns[0] ? firstObjectPayload(detailRuns[0].stdout) : {}
+
+        return {
+          itemId: createItemId(),
+          taskId,
+          source: 'arxiv',
+          sourceKey: candidate.sourceKey,
+          contentType: 'paper',
+          title: detail.title ?? candidate.title,
+          url: detail.url ?? candidate.url,
+          author: detail.authors ?? candidate.snippet,
+          publishedAt: detail.published ?? candidate.publishedAt,
+          snippet: candidate.snippet,
+          articleContent: detail.abstract ?? null,
+          transcript: null,
+          metadata: {
+            id: detail.id ?? candidate.raw?.id ?? null,
+          },
+          discoveryCommandId: candidate.discoveryCommandId,
+          detailCommandIds: detailRuns.map((detailRun) => detailRun.commandId),
+          detailStatus: detail.abstract ? 'succeeded' : 'missing',
           rawRefs: {
             candidate: candidate.raw,
           },
@@ -567,6 +684,7 @@ export function createSourceCatalog() {
   function listDiscoverySources() {
     return entries.map((entry) => ({
       sourceKey: entry.sourceKey,
+      source: entry.source,
       description: entry.description,
       contentType: entry.contentType,
       supportsDetail: entry.supportsDetail,

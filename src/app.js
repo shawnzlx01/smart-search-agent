@@ -2,11 +2,11 @@ import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { logger } from 'hono/logger'
 import { requestId } from 'hono/request-id'
+import { loadEnv } from './lib/env.js'
 import { requestContext } from './middlewares/request-context.js'
 import { createApiRouter } from './routes/api.js'
+import { createDataRouter } from './routes/data.js'
 import { createSearchService } from './services/search-service.js'
-
-const SERVICE_NAME = 'smart-search-agent'
 
 function buildCorsOptions(corsOrigin) {
   return {
@@ -18,25 +18,27 @@ function buildCorsOptions(corsOrigin) {
   }
 }
 
-export function createApp(config, services = {}) {
+export function createApp(config = loadEnv(), services = {}) {
+  const normalizedConfig = {
+    ...loadEnv(),
+    ...config,
+  }
   const app = new Hono()
-  const searchService = services.searchService ?? createSearchService({ dataDir: config.dataDir })
+  const searchService =
+    services.searchService ??
+    createSearchService({
+      dataDir: normalizedConfig.dataDir,
+      publicBaseUrl: normalizedConfig.publicBaseUrl,
+      wikiCompileTimeoutMs: normalizedConfig.wikiCompileTimeoutMs,
+    })
 
   app.use('*', requestId())
   app.use('*', logger())
   app.use('*', requestContext)
-  app.use('/api/*', cors(buildCorsOptions(config.corsOrigin)))
+  app.use('/api/*', cors(buildCorsOptions(normalizedConfig.corsOrigin)))
 
-  app.get('/health', (context) => {
-    return context.json({
-      ok: true,
-      service: SERVICE_NAME,
-      timestamp: new Date().toISOString(),
-      uptime: Math.round(process.uptime() * 100) / 100,
-      requestId: context.get('requestId') ?? null,
-    })
-  })
   app.route('/api', createApiRouter({ searchService }))
+  app.route('/data', createDataRouter({ dataDir: normalizedConfig.dataDir }))
   app.notFound((c) => {
     const currentRequestId = c.get('requestId') ?? null
     return c.json({ code: 404, message: 'NOT_FOUND', requestId: currentRequestId }, 404)

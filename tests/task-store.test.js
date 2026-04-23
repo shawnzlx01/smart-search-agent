@@ -166,3 +166,144 @@ test('task store writes platform phase summaries and deduplicated markdown files
     expect(secondMarkdown).toContain('第二条简介')
   })
 })
+
+test('task store writes wiki artifacts and exposes public wiki metadata', async () => {
+  await withTempDir(async (dataDir) => {
+    const taskStore = createTaskStore({
+      dataDir,
+      publicBaseUrl: 'https://smart-search.local',
+      generateTaskId: () => 'task_demo_wiki',
+    })
+    const task = await taskStore.createTask({
+      query: 'AI Agent 行业资讯',
+      requestId: 'req_task_wiki',
+    })
+
+    await taskStore.writeItems(task.taskId, [
+      {
+        itemId: 'item_001',
+        source: '36kr',
+        sourceKey: '36kr.search',
+        contentType: 'article',
+        title: 'AI Agent 行业进入落地期',
+        url: 'https://36kr.com/p/1234567890',
+        author: '时氪分享',
+        publishedAt: '2026-04-23',
+        detailStatus: 'succeeded',
+        transcript: null,
+        articleContent: '这是文章正文内容',
+        snippet: '这是文章摘要',
+      },
+    ])
+
+    await taskStore.writeWikiArtifacts(task.taskId, {
+      evidence: [
+        {
+          evidenceId: 'E1',
+          title: 'AI Agent 行业进入落地期',
+          source: '36kr',
+          sourceKey: '36kr.search',
+          url: 'https://36kr.com/p/1234567890',
+          publishedAt: '2026-04-23',
+          snippet: '这是文章摘要',
+          content: '这是文章正文内容',
+        },
+      ],
+      pages: [
+        {
+          title: 'Index',
+          pageType: 'index',
+          summary: 'Wiki entry page',
+          relativePath: 'index.md',
+          content: '# Index\n',
+        },
+        {
+          title: 'Overview',
+          pageType: 'overview',
+          summary: 'High level summary',
+          relativePath: 'overview.md',
+          content: '# Overview\n',
+        },
+        {
+          title: 'AI Agent',
+          pageType: 'topic',
+          summary: 'Cross-platform topic page',
+          relativePath: 'topics/ai-agent.md',
+          content: '# AI Agent\n',
+        },
+      ],
+    })
+
+    const wikiDir = join(dataDir, 'tasks', task.taskId, 'wiki')
+    const files = (await readdir(wikiDir)).sort()
+    const manifest = JSON.parse(await readFile(join(wikiDir, 'manifest.json'), 'utf8'))
+    const evidence = JSON.parse(await readFile(join(wikiDir, 'evidence.json'), 'utf8'))
+    const detail = await taskStore.getTaskDetail(task.taskId)
+
+    expect(files).toEqual([
+      'evidence.json',
+      'index.md',
+      'manifest.json',
+      'overview.md',
+      'topics',
+    ])
+    expect(manifest.entryPage.publicUrl).toBe(
+      'https://smart-search.local/data/tasks/task_demo_wiki/wiki/index.md'
+    )
+    expect(manifest.pages).toEqual([
+      expect.objectContaining({
+        title: 'Index',
+        pageType: 'index',
+        publicUrl: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/index.md',
+      }),
+      expect.objectContaining({
+        title: 'Overview',
+        pageType: 'overview',
+        publicUrl: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/overview.md',
+      }),
+      expect.objectContaining({
+        title: 'AI Agent',
+        pageType: 'topic',
+        publicUrl: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/topics/ai-agent.md',
+      }),
+    ])
+    expect(evidence).toEqual([
+      expect.objectContaining({
+        evidenceId: 'E1',
+        source: '36kr',
+      }),
+    ])
+    expect(detail.wiki).toEqual({
+      indexUrl: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/index.md',
+      overviewUrl: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/overview.md',
+      pageCount: 3,
+      pages: [
+        {
+          title: 'Index',
+          pageType: 'index',
+          url: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/index.md',
+        },
+        {
+          title: 'Overview',
+          pageType: 'overview',
+          url: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/overview.md',
+        },
+        {
+          title: 'AI Agent',
+          pageType: 'topic',
+          url: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/topics/ai-agent.md',
+        },
+      ],
+    })
+    expect(detail.raw).toEqual({
+      pages: [
+        {
+          platform: '36kr',
+          fileType: 'markdown',
+          url: 'https://smart-search.local/data/tasks/task_demo_wiki/36kr/AI%20Agent%20%E8%A1%8C%E4%B8%9A%E8%BF%9B%E5%85%A5%E8%90%BD%E5%9C%B0%E6%9C%9F.md',
+        },
+      ],
+    })
+    expect(detail.wikiCompileError).toBeNull()
+  })
+})

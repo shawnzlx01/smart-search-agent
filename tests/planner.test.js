@@ -114,6 +114,39 @@ test('planner prompt follows the search intent analysis template', async () => {
   expect(calls[0][0].content).toContain('### 输出格式')
 })
 
+test('planner prompt requires source-aware best-effort coverage', async () => {
+  const calls = []
+  const planner = createPlannerAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createCapturingModelStub(
+      {
+        focusTopic: 'AI芯片与算力',
+        keywords: ['AI芯片 最新新闻', 'AI chip arXiv', 'AI芯片 最近视频'],
+        sourcePlans: [
+          {
+            sourceKey: 'arxiv.search',
+            keywords: ['AI chip arXiv'],
+            discoveryLimit: 5,
+          },
+        ],
+      },
+      calls
+    ),
+  })
+
+  await planner.plan({
+    query: '最近AI芯片和算力领域有哪些新闻、论文和视频',
+    feedback: null,
+    attempt: 1,
+  })
+
+  expect(calls).toHaveLength(1)
+  expect(calls[0][0].content).toContain('best-effort')
+  expect(calls[0][0].content).toContain('不要因为缺少完美来源就放弃某个维度')
+  expect(calls[0][1].content).toContain('"availableSources"')
+  expect(calls[0][1].content).toContain('"arxiv.search"')
+})
+
 test('planner prompt turns evaluator feedback into explicit rewrite guidance', async () => {
   const calls = []
   const planner = createPlannerAgent({
