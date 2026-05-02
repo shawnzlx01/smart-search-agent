@@ -10,6 +10,31 @@ function createTestConfig() {
   }
 }
 
+test('GET / serves the agent demo page', async () => {
+  const searchService = {
+    async createTask() {
+      throw new Error('not used')
+    },
+    async getTask() {
+      throw new Error('not used')
+    },
+    async getTaskDetail() {
+      throw new Error('not used')
+    },
+  }
+  const app = createApp(createTestConfig(), { searchService })
+  const response = await app.request('http://localhost/')
+  const body = await response.text()
+
+  expect(response.status).toBe(200)
+  expect(response.headers.get('content-type')).toContain('text/html')
+  expect(body).toContain('Smart Search Agent')
+  expect(body).toContain('agent-demo-root')
+  expect(body).toContain('<h1>搜索智能体</h1>')
+  expect(body).toContain('实时执行视图')
+  expect(body).toContain('示例调研问题')
+})
+
 test('GET /health and /api/ping are not exposed', async () => {
   const searchService = {
     async createTask() {
@@ -191,29 +216,8 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
         },
         activeNode: null,
         lastEventAt: '2026-04-23T09:01:00.000Z',
-        nodeHistory: [
-          {
-            node: 'evaluator',
-            attempt: 1,
-            status: 'timed_out',
-          },
-        ],
-        plannerAttempts: [],
-        evaluationAttempts: [
-          {
-            attempt: 1,
-            timedOut: true,
-          },
-        ],
-        discoveryCommands: [],
-        detailCommands: [],
-        errors: [
-          {
-            code: 'EVALUATOR_TIMEOUT',
-            message: 'Evaluator timed out',
-          },
-        ],
-        itemIndex: [],
+        itemCount: 1,
+        errorCount: 1,
         wiki: {
           indexUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
           overviewUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/overview.md',
@@ -231,16 +235,19 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
             },
           ],
         },
-        raw: {
-          pages: [
-            {
-              platform: '36kr',
-              fileType: 'markdown',
-              url: 'https://smart-search.local/data/tasks/task_demo_001/36kr/demo.md',
-            },
-          ],
-        },
-        wikiCompileError: null,
+        platforms: [
+          {
+            platform: '36kr',
+            files: [
+              {
+                name: 'demo.md',
+                fileType: 'markdown',
+                phase: null,
+                url: 'https://smart-search.local/data/tasks/task_demo_001/36kr/demo.md',
+              },
+            ],
+          },
+        ],
       }
     },
   }
@@ -266,29 +273,8 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
     },
     activeNode: null,
     lastEventAt: '2026-04-23T09:01:00.000Z',
-    nodeHistory: [
-      {
-        node: 'evaluator',
-        attempt: 1,
-        status: 'timed_out',
-      },
-    ],
-    plannerAttempts: [],
-    evaluationAttempts: [
-      {
-        attempt: 1,
-        timedOut: true,
-      },
-    ],
-    discoveryCommands: [],
-    detailCommands: [],
-    errors: [
-      {
-        code: 'EVALUATOR_TIMEOUT',
-        message: 'Evaluator timed out',
-      },
-    ],
-    itemIndex: [],
+    itemCount: 1,
+    errorCount: 1,
     wiki: {
       indexUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
       overviewUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/overview.md',
@@ -306,16 +292,19 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
         },
       ],
     },
-    raw: {
-      pages: [
-        {
-          platform: '36kr',
-          fileType: 'markdown',
-          url: 'https://smart-search.local/data/tasks/task_demo_001/36kr/demo.md',
-        },
-      ],
-    },
-    wikiCompileError: null,
+    platforms: [
+      {
+        platform: '36kr',
+        files: [
+          {
+            name: 'demo.md',
+            fileType: 'markdown',
+            phase: null,
+            url: 'https://smart-search.local/data/tasks/task_demo_001/36kr/demo.md',
+          },
+        ],
+      },
+    ],
     requestId: 'req_search_detail',
   })
 })

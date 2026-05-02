@@ -143,7 +143,7 @@ test('evaluator system prompt defines bounded evaluation criteria and output rul
   expect(calls[0][0].content).toContain('不要进行网页搜索')
 })
 
-test('evaluator logs prompt and structured response for each model invocation', async () => {
+test('evaluator does not log model prompt or response by default', async () => {
   const capturedConsole = captureConsole('log')
   const response = {
     isMatch: true,
@@ -180,37 +180,160 @@ test('evaluator logs prompt and structured response for each model invocation', 
     capturedConsole.restore()
   }
 
-  const logs = capturedConsole.entries.map((entry) => JSON.parse(entry))
-  const promptLog = logs.find((entry) => entry.message === 'evaluator_model_prompt')
-  const responseLog = logs.find((entry) => entry.message === 'evaluator_model_response')
+  expect(capturedConsole.entries).toEqual([])
+})
 
-  expect(promptLog).toEqual(
-    expect.objectContaining({
-      level: 'info',
-      message: 'evaluator_model_prompt',
-      node: 'evaluator',
+test('evaluator does not print prompt or structured response when debug logs are enabled', async () => {
+  const capturedConsole = captureConsole('log')
+  const response = {
+    isMatch: true,
+    score: 0.9,
+    problems: [],
+    keywordAdvice: [],
+    sourceAdvice: [],
+    retryReason: '',
+  }
+  const evaluator = createEvaluatorAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createCapturingModelStub(response, []),
+    debugLogs: true,
+  })
+
+  try {
+    await evaluator.evaluate({
+      query: '最近 AI Agent 方向有哪些热门产品、文章和讨论',
+      plan: {
+        focusTopic: 'AI Agent',
+        keywords: ['AI Agent 热门产品', 'AI Agent 文章', 'AI Agent 讨论'],
+        sourcePlans: [
+          {
+            sourceKey: '36kr.search',
+            keywords: ['AI Agent 热门产品', 'AI Agent 文章'],
+            discoveryLimit: 10,
+          },
+        ],
+      },
       attempt: 2,
       taskId: 'task_eval_logs',
       requestId: 'req_eval_logs',
-      prompt: expect.any(Array),
     })
-  )
-  expect(promptLog.prompt[1].content).toContain('"query"')
-  expect(promptLog.prompt[1].content).toContain('"plan"')
-  expect(responseLog).toEqual(
+  } finally {
+    capturedConsole.restore()
+  }
+
+  expect(capturedConsole.entries).toEqual([])
+})
+
+test('evaluator normalizes legacy isMatch response to accept decision', async () => {
+  const evaluator = createEvaluatorAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createCapturingModelStub(
+      {
+        isMatch: true,
+        score: 0.9,
+        problems: [],
+        keywordAdvice: [],
+        sourceAdvice: [],
+        retryReason: '',
+      },
+      []
+    ),
+  })
+
+  const evaluation = await evaluator.evaluate({
+    query: 'AI Agent 热门产品',
+    plan: {
+      focusTopic: 'AI Agent',
+      keywords: ['AI Agent 热门产品'],
+      sourcePlans: [
+        {
+          sourceKey: 'producthunt.posts',
+          keywords: ['AI Agent 热门产品'],
+          discoveryLimit: 10,
+        },
+      ],
+    },
+  })
+
+  expect(evaluation).toEqual(
     expect.objectContaining({
-      level: 'info',
-      message: 'evaluator_model_response',
-      node: 'evaluator',
-      attempt: 2,
-      taskId: 'task_eval_logs',
-      requestId: 'req_eval_logs',
-      response,
+      isMatch: true,
+      decision: 'accept',
+      retryTargets: [],
+      warnings: [],
     })
   )
 })
 
-test('evaluator logs invocation errors with wrapped error code', async () => {
+test('evaluator preserves retry targets for local planning retries', async () => {
+  const evaluator = createEvaluatorAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createCapturingModelStub(
+      {
+        decision: 'revise',
+        score: 0.79,
+        blockingProblems: [],
+        warnings: ['文章源可补充 medium.search'],
+        problems: ['文章源需要补强'],
+        keywordAdvice: [],
+        sourceAdvice: ['补充 medium.search'],
+        retryTargets: [
+          {
+            type: 'source',
+            aspectId: 'articles',
+            reason: '文章维度缺少垂直文章源',
+            advice: ['medium.search'],
+          },
+        ],
+        aspectEvaluations: [
+          {
+            aspectId: 'articles',
+            keywordStatus: 'ok',
+            sourceStatus: 'revise',
+            bindingStatus: 'ok',
+          },
+        ],
+        retryReason: '文章源需要补强',
+      },
+      []
+    ),
+  })
+
+  const evaluation = await evaluator.evaluate({
+    query: '最近 AI Agent 方向有哪些热门文章',
+    plan: {
+      focusTopic: 'AI Agent',
+      keywords: ['AI agent articles'],
+      sourcePlans: [
+        {
+          aspectId: 'articles',
+          sourceKey: 'google-news.search',
+          keywords: ['AI agent articles'],
+          discoveryLimit: 10,
+        },
+      ],
+    },
+  })
+
+  expect(evaluation).toEqual(
+    expect.objectContaining({
+      isMatch: false,
+      decision: 'revise',
+      score: 0.79,
+      warnings: ['文章源可补充 medium.search'],
+      retryTargets: [
+        {
+          type: 'source',
+          aspectId: 'articles',
+          reason: '文章维度缺少垂直文章源',
+          advice: ['medium.search'],
+        },
+      ],
+    })
+  )
+})
+
+test('evaluator wraps invocation errors without printing console details', async () => {
   const capturedConsole = captureConsole('error')
   const evaluator = createEvaluatorAgent({
     sourceCatalog: createSourceCatalog(),
@@ -250,24 +373,9 @@ test('evaluator logs invocation errors with wrapped error code', async () => {
     capturedConsole.restore()
   }
 
-  const logs = capturedConsole.entries.map((entry) => JSON.parse(entry))
-
   expect(error).toBeTruthy()
   expect(error.code).toBe('EVALUATOR_INVOCATION_FAILED')
-  expect(logs).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        level: 'error',
-        message: 'evaluator_model_error',
-        node: 'evaluator',
-        attempt: 3,
-        taskId: 'task_eval_error',
-        requestId: 'req_eval_error',
-        code: 'EVALUATOR_INVOCATION_FAILED',
-        detail: 'upstream failed',
-      }),
-    ])
-  )
+  expect(capturedConsole.entries).toEqual([])
 })
 
 test('evaluator times out when model invocation does not return', async () => {

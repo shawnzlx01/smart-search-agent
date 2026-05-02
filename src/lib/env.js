@@ -1,10 +1,18 @@
+import { DEFAULT_WIKI_COMPILE_MAX_ITEMS, DEFAULT_WIKI_SOURCE_MAX_CHARS } from './wiki-defaults.js'
+
 const DEFAULT_PORT = 3000
 const DEFAULT_HOST = '0.0.0.0'
 const DEFAULT_NODE_ENV = 'development'
 const DEFAULT_CORS_ORIGIN = '*'
 const DEFAULT_DATA_DIR = 'data'
-const DEFAULT_OPENAI_TIMEOUT_MS = 15000
+const DEFAULT_OPENAI_TIMEOUT_MS = 120000
+const DEFAULT_RESULT_VALIDATOR_TIMEOUT_MS = 60000
+const DEFAULT_RESULT_VALIDATOR_MODEL = 'gpt-5.4-mini'
+const DEFAULT_RESULT_VALIDATOR_REASONING_EFFORT = 'low'
+const DEFAULT_RESULT_VALIDATOR_VERBOSITY = 'low'
 const DEFAULT_WIKI_COMPILE_TIMEOUT_MS = 900000
+const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high'])
+const VALID_VERBOSITY_LEVELS = new Set(['low', 'medium', 'high'])
 
 function buildDefaultPublicBaseUrl(host, port) {
   const normalizedHost = host === '0.0.0.0' ? '127.0.0.1' : host
@@ -45,6 +53,16 @@ function parseTimeoutMs(value, fallback) {
   return timeoutMs
 }
 
+function parseEnumValue(value, allowedValues, fallback) {
+  const normalizedValue = value?.trim()
+
+  return allowedValues.has(normalizedValue) ? normalizedValue : fallback
+}
+
+function parseBooleanFlag(value) {
+  return String(value ?? '').trim().toLowerCase() === 'true'
+}
+
 export function loadEnv(env = process.env) {
   const port = parsePort(env.PORT)
   const host = env.HOST?.trim() || DEFAULT_HOST
@@ -56,7 +74,10 @@ export function loadEnv(env = process.env) {
     corsOrigin: parseCorsOrigin(env.CORS_ORIGIN),
     dataDir: env.DATA_DIR?.trim() || DEFAULT_DATA_DIR,
     publicBaseUrl: env.PUBLIC_BASE_URL?.trim() || buildDefaultPublicBaseUrl(host, port),
+    workflowDebugLogs: parseBooleanFlag(env.WORKFLOW_DEBUG_LOGS),
     wikiCompileTimeoutMs: parseTimeoutMs(env.WIKI_COMPILE_TIMEOUT_MS, DEFAULT_WIKI_COMPILE_TIMEOUT_MS),
+    wikiCompileMaxItems: parseTimeoutMs(env.WIKI_COMPILE_MAX_ITEMS, DEFAULT_WIKI_COMPILE_MAX_ITEMS),
+    wikiSourceMaxChars: parseTimeoutMs(env.WIKI_SOURCE_MAX_CHARS, DEFAULT_WIKI_SOURCE_MAX_CHARS),
   }
 }
 
@@ -71,5 +92,20 @@ export function loadGptModelEnv(env = process.env) {
     temperature: Number.isNaN(temperature) ? 0 : temperature,
     maxRetries: Number.isNaN(maxRetries) ? 2 : maxRetries,
     timeoutMs: parseTimeoutMs(env.OPENAI_TIMEOUT_MS, DEFAULT_OPENAI_TIMEOUT_MS),
+    resultValidatorModel: env.RESULT_VALIDATOR_MODEL?.trim() || DEFAULT_RESULT_VALIDATOR_MODEL,
+    resultValidatorReasoningEffort: parseEnumValue(
+      env.RESULT_VALIDATOR_REASONING_EFFORT,
+      VALID_REASONING_EFFORTS,
+      DEFAULT_RESULT_VALIDATOR_REASONING_EFFORT
+    ),
+    resultValidatorVerbosity: parseEnumValue(
+      env.RESULT_VALIDATOR_VERBOSITY,
+      VALID_VERBOSITY_LEVELS,
+      DEFAULT_RESULT_VALIDATOR_VERBOSITY
+    ),
+    resultValidatorTimeoutMs: parseTimeoutMs(
+      env.RESULT_VALIDATOR_TIMEOUT_MS,
+      DEFAULT_RESULT_VALIDATOR_TIMEOUT_MS
+    ),
   }
 }

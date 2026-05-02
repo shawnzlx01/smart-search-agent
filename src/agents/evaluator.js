@@ -3,14 +3,47 @@ import { createChatOpenAI } from '../lib/openai.js'
 import { loadGptModelEnv } from '../lib/env.js'
 import { withTimeout } from '../lib/promise-timeout.js'
 
-const evaluationSchema = z.object({
-  isMatch: z.boolean(),
-  score: z.number().min(0).max(1),
-  problems: z.array(z.string()),
-  keywordAdvice: z.array(z.string()),
-  sourceAdvice: z.array(z.string()),
-  retryReason: z.string(),
+const retryTargetSchema = z.object({
+  type: z.string(),
+  aspectId: z.string().optional(),
+  reason: z.string().optional().default(''),
+  advice: z.array(z.string()).optional().default([]),
 })
+
+const aspectEvaluationSchema = z.object({
+  aspectId: z.string(),
+  keywordStatus: z.string().optional().default('unknown'),
+  sourceStatus: z.string().optional().default('unknown'),
+  bindingStatus: z.string().optional().default('unknown'),
+})
+
+const evaluationSchema = z.object({
+  isMatch: z.boolean().optional(),
+  decision: z.enum(['accept', 'revise', 'reject']).optional(),
+  score: z.number().min(0).max(1),
+  problems: z.array(z.string()).optional().default([]),
+  blockingProblems: z.array(z.string()).optional().default([]),
+  warnings: z.array(z.string()).optional().default([]),
+  keywordAdvice: z.array(z.string()).optional().default([]),
+  sourceAdvice: z.array(z.string()).optional().default([]),
+  retryTargets: z.array(retryTargetSchema).optional().default([]),
+  aspectEvaluations: z.array(aspectEvaluationSchema).optional().default([]),
+  retryReason: z.string().optional().default(''),
+})
+
+function normalizeEvaluation(response) {
+  const parsedEvaluation = evaluationSchema.parse(response)
+  const decision =
+    parsedEvaluation.decision ??
+    (parsedEvaluation.isMatch === true ? 'accept' : parsedEvaluation.score >= 0.6 ? 'revise' : 'reject')
+  const isMatch = parsedEvaluation.isMatch ?? decision === 'accept'
+
+  return {
+    ...parsedEvaluation,
+    isMatch,
+    decision,
+  }
+}
 
 function createEvaluatorError(code, message, cause) {
   const error = new Error(message)
@@ -21,19 +54,6 @@ function createEvaluatorError(code, message, cause) {
   }
 
   return error
-}
-
-function logEvaluator(level, entry) {
-  const logger = level === 'error' ? console.error : console.log
-  logger(JSON.stringify({ level, ...entry }))
-}
-
-function logEvaluatorInfo(entry) {
-  logEvaluator('info', entry)
-}
-
-function logEvaluatorError(entry) {
-  logEvaluator('error', entry)
 }
 
 function buildEvaluatorPrompt({ query, plan, sourceCatalog }) {
@@ -58,17 +78,29 @@ function buildEvaluatorPrompt({ query, plan, sourceCatalog }) {
 
 判定规则:
 - isMatch=true: plan 基本覆盖 query 的核心意图，且没有会明显导致搜索偏题的问题。
+- decision=accept: 核心维度已覆盖，可以直接执行。
+- decision=revise: 有关键词、来源或绑定可优化项，但 plan 仍基本可执行；这类问题应放入 warnings 或 retryTargets。
+- decision=reject: focusTopic 偏题、缺核心维度、没有可执行 sourcePlans，或 sourcePlans 与 query 明显冲突。
 - 评估必须基于输入 JSON 里的 availableSources，这代表系统当前真实可执行的数据源。
-- 如果 availableSources 中存在明显更合适的来源，plan 却使用弱相关来源承接该维度，应判 isMatch=false 并给出 sourceAdvice。
+- 如果 availableSources 中存在明显更合适的来源，plan 却使用弱相关来源承接该维度，应优先给 source 类型 retryTargets；只有导致核心维度不可执行时才 reject。
 - 如果某个维度没有理想来源，但 plan 已用 availableSources 中最接近的来源和明确关键词做 best-effort 覆盖，不能因为没有理想来源就阻断爬取，应判为可执行或小问题。
 - isMatch=false: focusTopic 偏题、关键词过宽/过窄/遗漏关键维度、没有可执行 sourcePlans、忽略已有更合适来源，或计划不可执行。
 - score 取 0 到 1。0.85-1 表示可直接执行，0.6-0.84 表示有小问题但大体可用，低于 0.6 表示需要重写。
 
+阻断与非阻断边界:
+- 不要因为“还有更好来源/关键词可以补充”就 reject；核心维度已覆盖且 sourcePlans 可执行时，应 accept 或 revise。
+- 缺少用户明确要求的维度是 blockingProblems，例如问“产品、文章、讨论”却没有讨论维度。
+- sourceKey 非最优但能抓到相关内容是 warning；sourceKey 与维度明显冲突才是 blockingProblems。
+- 关键词模板化但仍包含核心实体和维度词时是 revise；关键词偏题、只有散词、或遗漏核心实体才 reject。
+- retryTargets 必须精准指向要局部重跑的部分：keyword 问题用 type=keyword，source 问题用 type=source，绑定/组装问题用 type=assembler，意图/focus/aspect 缺失用 type=intent。
+
 输出要求:
 - 只输出结构化评估结果，不要 Markdown，不要解释过程。
-- problems、keywordAdvice、sourceAdvice 每项最多 3 条，每条简短明确。
-- isMatch=true 时 problems、keywordAdvice、sourceAdvice 使用空数组，retryReason 使用空字符串。
-- isMatch=false 时 retryReason 必须用一句话说明为什么需要 planner 重试。`,
+- 必须输出 decision、score、problems、keywordAdvice、sourceAdvice、retryTargets、retryReason。
+- retryTargets.type 使用 intent、keyword、source、assembler 中的一种，用来指示局部重跑目标。
+- problems、keywordAdvice、sourceAdvice、warnings 每项最多 3 条，每条简短明确。
+- decision=accept 时 isMatch=true，problems、keywordAdvice、sourceAdvice、warnings、retryTargets 使用空数组，retryReason 使用空字符串。
+- decision=revise 或 reject 时 isMatch=false，retryReason 必须用一句话说明为什么需要局部重试或为什么被阻断。`,
     },
     {
       role: 'user',
@@ -85,7 +117,12 @@ function buildEvaluatorPrompt({ query, plan, sourceCatalog }) {
   ]
 }
 
-export function createEvaluatorAgent({ sourceCatalog, model = createChatOpenAI(), timeoutMs = loadGptModelEnv().timeoutMs } = {}) {
+export function createEvaluatorAgent({
+  sourceCatalog,
+  model = createChatOpenAI(),
+  timeoutMs = loadGptModelEnv().timeoutMs,
+  debugLogs = false,
+} = {}) {
   async function evaluate({ query, plan, attempt = null, taskId = null, requestId = null }) {
     if (!model) {
       throw createEvaluatorError(
@@ -95,18 +132,6 @@ export function createEvaluatorAgent({ sourceCatalog, model = createChatOpenAI()
     }
 
     const prompt = buildEvaluatorPrompt({ query, plan, sourceCatalog })
-    const logContext = {
-      taskId,
-      requestId,
-      node: 'evaluator',
-      attempt,
-    }
-
-    logEvaluatorInfo({
-      message: 'evaluator_model_prompt',
-      ...logContext,
-      prompt,
-    })
 
     try {
       const runnable = model.withStructuredOutput(evaluationSchema)
@@ -119,13 +144,7 @@ export function createEvaluatorAgent({ sourceCatalog, model = createChatOpenAI()
           ),
       })
 
-      logEvaluatorInfo({
-        message: 'evaluator_model_response',
-        ...logContext,
-        response,
-      })
-
-      return evaluationSchema.parse(response)
+      return normalizeEvaluation(response)
     } catch (error) {
       let nextError = error
 
@@ -138,13 +157,6 @@ export function createEvaluatorAgent({ sourceCatalog, model = createChatOpenAI()
           error
         )
       }
-
-      logEvaluatorError({
-        message: 'evaluator_model_error',
-        ...logContext,
-        code: nextError?.code ?? null,
-        detail: nextError?.message ?? null,
-      })
 
       throw nextError
     }

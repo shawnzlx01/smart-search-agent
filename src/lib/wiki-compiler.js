@@ -1,6 +1,9 @@
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { tmpdir } from 'node:os'
+import { sanitizeFileSegment, sanitizeTitleFileSegment } from './file-name.js'
+import { DEFAULT_WIKI_SOURCE_MAX_CHARS } from './wiki-defaults.js'
+import { pickWikiContent, truncateWikiContent } from './wiki-content.js'
 
 const LLM_WIKI_COMPILER_VERSION = '0.3.0'
 const DEFAULT_COMMAND_TIMEOUT_MS = 180000
@@ -27,20 +30,7 @@ function truncateLogPreview(value, maxLength = LOG_PREVIEW_LENGTH) {
   return `${text.slice(0, maxLength)}...`
 }
 
-function defaultLogger(entry) {
-  const method = entry.level === 'error' ? console.error : console.log
-  method(JSON.stringify(entry))
-}
-
-function sanitizeFileSegment(value, fallback = 'source') {
-  const normalized = String(value ?? '')
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^[. ]+|[. ]+$/g, '')
-
-  return normalized || fallback
-}
+function noopLogger() {}
 
 function normalizeOpenAIBaseUrl(value) {
   const normalized = String(value ?? '').trim().replace(/\/+$/g, '')
@@ -52,19 +42,7 @@ function normalizeOpenAIBaseUrl(value) {
   return normalized.endsWith('/v1') ? normalized : `${normalized}/v1`
 }
 
-function pickContent(item) {
-  const candidates = [item.transcript, item.articleContent, item.snippet]
-
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim()) {
-      return candidate.trim()
-    }
-  }
-
-  return '暂无正文内容'
-}
-
-function renderSourceMarkdown(item) {
+function renderSourceMarkdown(item, content) {
   const title = item.title?.trim() || 'Untitled'
   const author = item.author?.trim() || '未知'
   const publishedAt = item.publishedAt?.trim() || '未知'
@@ -82,35 +60,21 @@ function renderSourceMarkdown(item) {
     '',
     '## 内容',
     '',
-    pickContent(item),
+    content || '暂无正文内容',
     '',
   ].join('\n')
 }
 
-function buildEvidence(items) {
-  return items.map((item, index) => ({
-    evidenceId: `E${index + 1}`,
-    itemId: item.itemId,
-    title: item.title,
-    source: item.source,
-    sourceKey: item.sourceKey,
-    url: item.url,
-    author: item.author ?? null,
-    publishedAt: item.publishedAt ?? null,
-    contentType: item.contentType ?? null,
-    detailStatus: item.detailStatus ?? null,
-  }))
-}
-
-async function writeSources(rootDir, items) {
+async function writeSources(rootDir, items, maxSourceChars) {
   const sourcesDir = join(rootDir, 'sources')
   const usedNames = new Set()
+  let contentTruncatedCount = 0
 
   await mkdir(sourcesDir, { recursive: true })
 
   for (const [index, item] of items.entries()) {
     const platform = sanitizeFileSegment(item.source, 'unknown')
-    const title = sanitizeFileSegment(item.title, `source-${index + 1}`)
+    const title = sanitizeTitleFileSegment(item.title, `source-${index + 1}`)
     const baseName = `${platform}-${title}`
     let fileName = `${baseName}.md`
     let suffix = 2
@@ -121,7 +85,18 @@ async function writeSources(rootDir, items) {
     }
 
     usedNames.add(fileName)
-    await writeFile(join(sourcesDir, fileName), renderSourceMarkdown(item))
+    const content = pickWikiContent(item)
+    const truncatedContent = truncateWikiContent(content, maxSourceChars)
+
+    if (truncatedContent.wasTruncated) {
+      contentTruncatedCount += 1
+    }
+
+    await writeFile(join(sourcesDir, fileName), renderSourceMarkdown(item, truncatedContent.content))
+  }
+
+  return {
+    contentTruncatedCount,
   }
 }
 
@@ -309,33 +284,43 @@ async function defaultRunCommand({ cwd, env, timeoutMs, commandArgs }) {
   }
 }
 
-async function resolveCommandArgs(cliCommand) {
+async function resolveCommandArgs(cliCommand, cwd) {
   if (Array.isArray(cliCommand) && cliCommand.length > 0) {
-    return [...cliCommand, 'compile']
+    return {
+      commandArgs: [...cliCommand, 'compile'],
+      commandSource: 'configured',
+    }
   }
 
-  const localBin = join(process.cwd(), 'node_modules', '.bin', 'llmwiki')
+  const localBin = join(cwd, 'node_modules', '.bin', 'llmwiki')
 
   if (await fileExists(localBin)) {
-    return [localBin, 'compile']
+    return {
+      commandArgs: [localBin, 'compile'],
+      commandSource: 'local_bin',
+    }
   }
 
-  return ['npx', '-y', `llm-wiki-compiler@${LLM_WIKI_COMPILER_VERSION}`, 'compile']
+  return {
+    commandArgs: ['npx', '-y', `llm-wiki-compiler@${LLM_WIKI_COMPILER_VERSION}`, 'compile'],
+    commandSource: 'npx',
+  }
 }
 
 export function createWikiCompiler({
   env = process.env,
+  cwd = process.cwd(),
   timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+  maxSourceChars = DEFAULT_WIKI_SOURCE_MAX_CHARS,
   cliCommand = null,
   runCommand = defaultRunCommand,
   createWorkspace = () => mkdtemp(join(tmpdir(), 'smart-search-agent-llmwiki-')),
   cleanup = true,
-  logger = defaultLogger,
+  logger = noopLogger,
 } = {}) {
-  async function compile({ items }) {
+  async function compile({ items, selectionSummary = null }) {
     if (!Array.isArray(items) || items.length === 0) {
       return {
-        evidence: [],
         pages: [],
       }
     }
@@ -343,16 +328,28 @@ export function createWikiCompiler({
     const workspace = await createWorkspace()
 
     try {
-      await writeSources(workspace, items)
+      const sourceWriteSummary = await writeSources(workspace, items, maxSourceChars)
 
-      const commandArgs = await resolveCommandArgs(cliCommand)
+      const { commandArgs, commandSource } = await resolveCommandArgs(cliCommand, cwd)
+      const selectedSources = Array.isArray(selectionSummary?.selectedSources)
+        ? selectionSummary.selectedSources
+        : [...new Set(items.map((item) => item.source).filter(Boolean))]
+      const totalItemCount = selectionSummary?.totalItemCount ?? items.length
+      const selectedItemCount = selectionSummary?.selectedItemCount ?? items.length
+      const skippedItemCount = selectionSummary?.skippedItemCount ?? Math.max(totalItemCount - items.length, 0)
       logger({
         level: 'info',
         message: 'wiki_compile_started',
         workspace,
         itemCount: items.length,
+        totalItemCount,
+        selectedItemCount,
+        skippedItemCount,
+        selectedSources,
         timeoutMs,
         commandArgs,
+        commandSource,
+        contentTruncatedCount: sourceWriteSummary.contentTruncatedCount,
       })
       const result = await runCommand({
         cwd: workspace,
@@ -365,13 +362,19 @@ export function createWikiCompiler({
         message: 'wiki_compile_command_completed',
         workspace,
         itemCount: items.length,
+        totalItemCount,
+        selectedItemCount,
+        skippedItemCount,
+        selectedSources,
         timeoutMs,
         commandArgs,
+        commandSource,
         exitCode: result.exitCode,
         timedOut: result.timedOut ?? false,
         durationMs: result.durationMs ?? null,
         stdoutPreview: truncateLogPreview(result.stdout),
         stderrPreview: truncateLogPreview(result.stderr),
+        contentTruncatedCount: sourceWriteSummary.contentTruncatedCount,
       })
 
       if (result.exitCode !== 0) {
@@ -391,7 +394,6 @@ export function createWikiCompiler({
       }
 
       return {
-        evidence: buildEvidence(items),
         pages,
       }
     } finally {

@@ -12,6 +12,12 @@ export function createChatOpenAI(env = loadGptModelEnv()) {
     temperature: env.temperature,
     maxRetries: env.maxRetries,
     timeout: env.timeoutMs,
+    reasoning: env.reasoningEffort
+      ? {
+          effort: env.reasoningEffort,
+        }
+      : undefined,
+    verbosity: env.verbosity,
     configuration: env.baseUrl
       ? {
           baseURL: env.baseUrl,

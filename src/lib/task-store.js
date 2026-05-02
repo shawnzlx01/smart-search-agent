@@ -1,5 +1,7 @@
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { dirname, extname, join, sep } from 'node:path'
+import { sanitizeFileSegment, sanitizeTitleFileSegment } from './file-name.js'
+import { hasPrimaryWikiContent, pickPrimaryWikiContent } from './wiki-content.js'
 
 const DEFAULT_PROGRESS = {
   phase: 'queued',
@@ -34,14 +36,17 @@ function createTaskRecord({ taskId, query, requestId, now }) {
     maxRetryCount: 2,
     plannerAttempts: [],
     evaluationAttempts: [],
+    resultValidationAttempts: [],
     activePlan: null,
     discoveryCommands: [],
     detailCommands: [],
     progress: cloneProgress(),
     nodeHistory: [],
+    traceEvents: [],
     activeNode: null,
     lastEventAt: now,
     itemIndex: [],
+    rejectedItemCount: 0,
     errors: [],
   }
 }
@@ -75,16 +80,6 @@ async function writeText(path, value) {
   await writeFile(path, value)
 }
 
-function sanitizeFileSegment(value, fallback = 'untitled') {
-  const normalized = String(value ?? '')
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^[. ]+|[. ]+$/g, '')
-
-  return normalized || fallback
-}
-
 function normalizePlatformName(value) {
   return sanitizeFileSegment(value, 'unknown')
 }
@@ -114,15 +109,7 @@ function encodeUrlPath(path) {
 }
 
 function pickMarkdownContent(item) {
-  const candidates = [item.transcript, item.articleContent, item.snippet]
-
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim()) {
-      return candidate.trim()
-    }
-  }
-
-  return '暂无正文内容'
+  return pickPrimaryWikiContent(item) || '暂无正文内容'
 }
 
 function renderItemMarkdown(item) {
@@ -193,6 +180,14 @@ export function createTaskStore({
     return join(getWikiDir(taskId), relativePath)
   }
 
+  function getRunDir(taskId) {
+    return join(getTaskDir(taskId), 'run')
+  }
+
+  function getRunArtifactPath(taskId, fileName) {
+    return join(getRunDir(taskId), fileName)
+  }
+
   function buildPublicUrl(taskId, relativePath) {
     const encodedTaskId = encodeURIComponent(taskId)
     const encodedRelativePath = encodeUrlPath(relativePath)
@@ -219,7 +214,7 @@ export function createTaskStore({
   }
 
   function buildUniqueMarkdownName(usedNames, title) {
-    const baseName = sanitizeFileSegment(title, 'untitled')
+    const baseName = sanitizeTitleFileSegment(title, 'untitled')
     const initialName = `${baseName}.md`
 
     if (!usedNames.has(initialName)) {
@@ -257,9 +252,16 @@ export function createTaskStore({
       const taskRecord = await readJson(getTaskPath(taskId))
       taskRecord.progress = cloneProgress(taskRecord.progress)
       taskRecord.nodeHistory = Array.isArray(taskRecord.nodeHistory) ? taskRecord.nodeHistory : []
+      taskRecord.traceEvents = Array.isArray(taskRecord.traceEvents) ? taskRecord.traceEvents : []
+      taskRecord.resultValidationAttempts = Array.isArray(taskRecord.resultValidationAttempts)
+        ? taskRecord.resultValidationAttempts
+        : []
       taskRecord.activeNode = taskRecord.activeNode ?? null
       taskRecord.lastEventAt = taskRecord.lastEventAt ?? taskRecord.updatedAt ?? taskRecord.createdAt ?? null
       taskRecord.itemIndex = Array.isArray(taskRecord.itemIndex) ? taskRecord.itemIndex : []
+      taskRecord.rejectedItemCount = Number.isInteger(taskRecord.rejectedItemCount)
+        ? taskRecord.rejectedItemCount
+        : 0
       taskRecord.errors = Array.isArray(taskRecord.errors) ? taskRecord.errors : []
 
       return taskRecord
@@ -292,10 +294,19 @@ export function createTaskStore({
     nextTaskRecord.nodeHistory = Array.isArray(nextTaskRecord.nodeHistory)
       ? nextTaskRecord.nodeHistory
       : []
+    nextTaskRecord.traceEvents = Array.isArray(nextTaskRecord.traceEvents)
+      ? nextTaskRecord.traceEvents
+      : []
+    nextTaskRecord.resultValidationAttempts = Array.isArray(nextTaskRecord.resultValidationAttempts)
+      ? nextTaskRecord.resultValidationAttempts
+      : []
     nextTaskRecord.activeNode = nextTaskRecord.activeNode ?? null
     nextTaskRecord.lastEventAt =
       nextTaskRecord.lastEventAt ?? nextTaskRecord.updatedAt ?? nextTaskRecord.createdAt ?? null
     nextTaskRecord.itemIndex = Array.isArray(nextTaskRecord.itemIndex) ? nextTaskRecord.itemIndex : []
+    nextTaskRecord.rejectedItemCount = Number.isInteger(nextTaskRecord.rejectedItemCount)
+      ? nextTaskRecord.rejectedItemCount
+      : 0
     nextTaskRecord.errors = Array.isArray(nextTaskRecord.errors) ? nextTaskRecord.errors : []
 
     await writeJson(getTaskPath(taskId), nextTaskRecord)
@@ -320,13 +331,15 @@ export function createTaskStore({
   }
 
   async function writeItems(taskId, items) {
-    const itemsBySource = items.reduce((accumulator, item) => {
+    const itemsBySource = (Array.isArray(items) ? items : [])
+      .filter((item) => hasPrimaryWikiContent(item))
+      .reduce((accumulator, item) => {
       const source = normalizePlatformName(item.source)
       const entries = accumulator.get(source) ?? []
       entries.push(item)
       accumulator.set(source, entries)
       return accumulator
-    }, new Map())
+      }, new Map())
 
     for (const [source, sourceItems] of itemsBySource.entries()) {
       const usedNames = await getExistingMarkdownNames(taskId, source)
@@ -347,13 +360,10 @@ export function createTaskStore({
 
   async function writeWikiArtifacts(taskId, wikiArtifacts) {
     const pages = Array.isArray(wikiArtifacts?.pages) ? wikiArtifacts.pages : []
-    const evidence = Array.isArray(wikiArtifacts?.evidence) ? wikiArtifacts.evidence : []
 
     for (const page of pages) {
       await writeText(getWikiPath(taskId, page.relativePath), page.content)
     }
-
-    await writeJson(getWikiPath(taskId, 'evidence.json'), evidence)
 
     const manifestPages = pages.map((page) => ({
       title: page.title,
@@ -379,6 +389,30 @@ export function createTaskStore({
     return manifest
   }
 
+  async function writeRunArtifact(taskId, name, value, format = 'json') {
+    const fileName = format === 'text' ? `${name}.md` : `${name}.json`
+    const artifactPath = getRunArtifactPath(taskId, fileName)
+
+    if (format === 'text') {
+      await writeText(artifactPath, value)
+    } else {
+      await writeJson(artifactPath, value)
+    }
+
+    return buildPublicUrl(taskId, `run/${fileName}`)
+  }
+
+  async function writeRejectedItems(taskId, rejectedItems) {
+    const entries = Array.isArray(rejectedItems) ? rejectedItems : []
+
+    await writeRunArtifact(taskId, 'rejected-items', entries)
+
+    return updateTask(taskId, (taskRecord) => {
+      taskRecord.rejectedItemCount = entries.length
+      return taskRecord
+    })
+  }
+
   async function readWikiManifest(taskId) {
     try {
       return await readJson(getWikiPath(taskId, 'manifest.json'))
@@ -391,18 +425,40 @@ export function createTaskStore({
     }
   }
 
-  async function listRawPages(taskId) {
+  function getPlatformFilePhase(name) {
+    if (name === 'discovery.json') {
+      return 'discovery'
+    }
+
+    if (name === 'detail.json') {
+      return 'detail'
+    }
+
+    return null
+  }
+
+  function getPlatformFileSortRank(file) {
+    if (file.phase === 'discovery') {
+      return 0
+    }
+
+    if (file.phase === 'detail') {
+      return 1
+    }
+
+    return 2
+  }
+
+  async function listPlatformFiles(taskId, platform) {
     async function walk(relativeDir = '') {
-      const dirPath = relativeDir ? join(getTaskDir(taskId), relativeDir) : getTaskDir(taskId)
+      const dirPath = relativeDir
+        ? join(getPlatformDir(taskId, platform), relativeDir)
+        : getPlatformDir(taskId, platform)
       const entries = await readdir(dirPath, { withFileTypes: true })
       const files = []
 
       for (const entry of entries) {
         const relativePath = relativeDir ? join(relativeDir, entry.name) : entry.name
-
-        if (entry.name === 'task.json' || relativePath === 'wiki' || relativePath.startsWith(`wiki${sep}`)) {
-          continue
-        }
 
         if (entry.isDirectory()) {
           files.push(...(await walk(relativePath)))
@@ -419,17 +475,50 @@ export function createTaskStore({
 
     return files
       .filter((relativePath) => ['.md', '.json'].includes(extname(relativePath)))
-      .sort()
       .map((relativePath) => {
-        const [platform = 'unknown'] = relativePath.split(sep)
         const extension = extname(relativePath)
+        const name = relativePath.split(sep).join('/')
 
         return {
-          platform,
+          name,
           fileType: extension === '.md' ? 'markdown' : 'json',
-          url: buildPublicUrl(taskId, relativePath.split(sep).join('/')),
+          phase: getPlatformFilePhase(name),
+          url: buildPublicUrl(taskId, `${platform}/${name}`),
         }
       })
+      .sort((left, right) => {
+        const rankDifference = getPlatformFileSortRank(left) - getPlatformFileSortRank(right)
+
+        if (rankDifference !== 0) {
+          return rankDifference
+        }
+
+        return left.name.localeCompare(right.name)
+      })
+  }
+
+  async function listPlatforms(taskId) {
+    const entries = await readdir(getTaskDir(taskId), { withFileTypes: true })
+    const platforms = []
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || ['wiki', 'run'].includes(entry.name)) {
+        continue
+      }
+
+      const files = await listPlatformFiles(taskId, entry.name)
+
+      if (files.length === 0) {
+        continue
+      }
+
+      platforms.push({
+        platform: entry.name,
+        files,
+      })
+    }
+
+    return platforms.sort((left, right) => left.platform.localeCompare(right.platform))
   }
 
   async function getTaskSummary(taskId) {
@@ -448,6 +537,7 @@ export function createTaskStore({
       planSummary: buildPlanSummary(taskRecord),
       errorCount: taskRecord.errors.length,
       itemCount: taskRecord.itemIndex.length,
+      rejectedItemCount: taskRecord.rejectedItemCount,
     }
   }
 
@@ -459,18 +549,28 @@ export function createTaskStore({
     }
 
     const manifest = await readWikiManifest(taskId)
-    const wikiCompileError =
-      [...taskRecord.errors].reverse().find((entry) => entry.code === 'WIKI_COMPILE_FAILED') ?? null
 
     return {
-      ...taskRecord,
+      taskId: taskRecord.taskId,
+      query: taskRecord.query,
+      status: taskRecord.status,
+      createdAt: taskRecord.createdAt ?? null,
+      startedAt: taskRecord.startedAt ?? null,
+      finishedAt: taskRecord.finishedAt ?? null,
       progress: cloneProgress(taskRecord.progress),
-      nodeHistory: Array.isArray(taskRecord.nodeHistory) ? taskRecord.nodeHistory : [],
       activeNode: taskRecord.activeNode ?? null,
       lastEventAt: taskRecord.lastEventAt ?? null,
-      planSummary: buildPlanSummary(taskRecord),
-      errorCount: taskRecord.errors.length,
       itemCount: taskRecord.itemIndex.length,
+      errorCount: taskRecord.errors.length,
+      items: taskRecord.itemIndex.map((item) => ({
+        itemId: item.itemId ?? null,
+        source: item.source ?? null,
+        sourceKey: item.sourceKey ?? null,
+        title: item.title ?? null,
+        url: item.url ?? null,
+        detailStatus: item.detailStatus ?? null,
+      })),
+      platforms: await listPlatforms(taskId),
       wiki: {
         indexUrl: manifest?.entryPage?.publicUrl ?? null,
         overviewUrl: manifest?.overviewPage?.publicUrl ?? null,
@@ -483,10 +583,6 @@ export function createTaskStore({
             }))
           : [],
       },
-      raw: {
-        pages: await listRawPages(taskId),
-      },
-      wikiCompileError,
     }
   }
 
@@ -500,6 +596,8 @@ export function createTaskStore({
     getTaskSummary,
     getTaskPath,
     updateTask,
+    writeRunArtifact,
+    writeRejectedItems,
     writeWikiArtifacts,
     writeItems,
     writePhaseCommands,

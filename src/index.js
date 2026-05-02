@@ -1,3 +1,4 @@
+import { websocket } from 'hono/bun'
 import { createApp } from './app.js'
 import { loadEnv } from './lib/env.js'
 
@@ -35,7 +36,10 @@ async function main() {
 
   try {
     const server = Bun.serve({
-      fetch: app.fetch,
+      fetch(request, server) {
+        return app.fetch(request, { server })
+      },
+      websocket,
       port: env.port,
       hostname: env.host,
     })

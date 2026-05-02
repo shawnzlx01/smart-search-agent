@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "bun --watch --no-clear-screen src/index.js",
+    "eval": "bun run src/scripts/run-evals.js",
     "test": "bun test",
     "start": "bun run src/index.js"
   },
@@ -13,6 +14,7 @@
     "@langchain/openai": "^1.4.4",
     "hono": "^4.10.0",
     "langchain": "^1.3.3",
+    "llm-wiki-compiler": "0.3.0",
     "zod": "^4.3.6"
   }
 }

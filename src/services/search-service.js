@@ -10,13 +10,23 @@ function buildDefaultDataDir() {
 export function createSearchService({
   dataDir = buildDefaultDataDir(),
   publicBaseUrl,
+  workflowDebugLogs = false,
   wikiCompileTimeoutMs,
+  wikiCompileMaxItems,
+  wikiSourceMaxChars,
   taskStore = createTaskStore({ dataDir, publicBaseUrl }),
   createWikiCompilerImpl = createWikiCompiler,
   createWorkflowRunnerImpl = createWorkflowRunner,
+  taskEvents = null,
   workflowRunner = createWorkflowRunnerImpl({
     taskStore,
-    wikiCompiler: createWikiCompilerImpl({ timeoutMs: wikiCompileTimeoutMs }),
+    taskEvents,
+    wikiCompiler: createWikiCompilerImpl({
+      timeoutMs: wikiCompileTimeoutMs,
+      maxSourceChars: wikiSourceMaxChars,
+    }),
+    wikiCompileMaxItems,
+    debugLogs: workflowDebugLogs,
   }),
   scheduleTask = queueMicrotask,
 } = {}) {

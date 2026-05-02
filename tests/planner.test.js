@@ -27,6 +27,18 @@ function createCapturingModelStub(response, calls) {
   }
 }
 
+function createFailingModelStub() {
+  return {
+    withStructuredOutput() {
+      return {
+        async invoke() {
+          throw new Error('model should not be called')
+        },
+      }
+    },
+  }
+}
+
 test('planner fails when no llm model is available', async () => {
   const planner = createPlannerAgent({
     sourceCatalog: createSourceCatalog(),
@@ -186,6 +198,121 @@ test('planner prompt turns evaluator feedback into explicit rewrite guidance', a
   expect(calls[0][1].content).toContain('加入 AI Agent 讨论')
   expect(calls[0][1].content).toContain('补充 weibo.search')
   expect(calls[0][1].content).toContain('搜索计划没有覆盖讨论需求')
+})
+
+test('planner uses llm only for intent keywords and assembles sources deterministically', async () => {
+  const calls = []
+  const planner = createPlannerAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createCapturingModelStub(
+      {
+        focusTopic: 'AI Agent',
+        languages: ['zh', 'en'],
+        aspects: [
+          {
+            id: 'products',
+            label: '热门产品',
+            contentTypes: ['product'],
+            freshness: 'recent',
+            keywords: ['AI agent products', 'AI agent launches'],
+          },
+          {
+            id: 'articles',
+            label: '近期热门文章',
+            contentTypes: ['article'],
+            freshness: 'recent',
+            keywords: ['AI agent articles'],
+          },
+        ],
+      },
+      calls
+    ),
+  })
+
+  const plan = await planner.plan({
+    query: '最近 AI Agent 方向有哪些热门产品和文章',
+    feedback: null,
+    attempt: 1,
+  })
+
+  expect(calls).toHaveLength(1)
+  expect(plan.intentPlan.aspects).toHaveLength(2)
+  expect(plan.sourcePlans).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        aspectId: 'products',
+        sourceKey: 'producthunt.posts',
+        keywords: expect.arrayContaining(['AI agent products']),
+      }),
+      expect.objectContaining({
+        aspectId: 'articles',
+        sourceKey: 'google-news.search',
+        keywords: expect.arrayContaining(['AI agent articles']),
+      }),
+    ])
+  )
+})
+
+test('planner reroutes sources without calling llm for source-only retry feedback', async () => {
+  const planner = createPlannerAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createFailingModelStub(),
+  })
+  const previousPlan = {
+    focusTopic: 'AI Agent',
+    keywords: ['AI agent articles'],
+    intentPlan: {
+      focusTopic: 'AI Agent',
+      aspects: [
+        {
+          id: 'articles',
+          label: '近期热门文章',
+          contentTypes: ['article'],
+          keywords: ['AI agent articles'],
+        },
+      ],
+    },
+    sourcePlans: [
+      {
+        aspectId: 'articles',
+        sourceKey: 'google-news.search',
+        keywords: ['AI agent articles'],
+        discoveryLimit: 10,
+      },
+    ],
+  }
+
+  const plan = await planner.plan({
+    query: '最近 AI Agent 方向有哪些热门文章',
+    feedback: {
+      decision: 'revise',
+      retryTargets: [
+        {
+          type: 'source',
+          aspectId: 'articles',
+          advice: ['medium.search', 'substack.search'],
+        },
+      ],
+    },
+    previousPlan,
+    attempt: 2,
+  })
+
+  expect(plan.intentPlan).toEqual(previousPlan.intentPlan)
+  expect(plan.sourcePlans).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        aspectId: 'articles',
+        sourceKey: 'medium.search',
+        keywords: ['AI agent articles'],
+      }),
+      expect.objectContaining({
+        aspectId: 'articles',
+        sourceKey: 'substack.search',
+        keywords: ['AI agent articles'],
+      }),
+    ])
+  )
 })
 
 test('planner times out when model invocation does not return', async () => {
