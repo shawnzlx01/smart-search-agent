@@ -19,9 +19,9 @@ const examplePrompts = document.querySelectorAll('.example-prompt')
 const artifactPanelTitle = document.querySelector('#artifactPanelTitle')
 const artifactBackButton = document.querySelector('#artifactBackButton')
 const artifactContent = document.querySelector('#artifactContent')
+const artifactPanelLabel = '平台抓取数据'
 
-artifactContent.dataset.panelLabel = '平台抓取数据'
-artifactContent.classList.add('platform-data')
+artifactContent.dataset.panelLabel = artifactPanelLabel
 
 const NODE_LABELS = {
   planner: '制定搜索计划',

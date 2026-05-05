@@ -25,14 +25,27 @@ test('GET / serves the agent demo page', async () => {
   const app = createApp(createTestConfig(), { searchService })
   const response = await app.request('http://localhost/')
   const body = await response.text()
+  const scriptResponse = await app.request('http://localhost/assets/app.js')
+  const scriptBody = await scriptResponse.text()
 
   expect(response.status).toBe(200)
   expect(response.headers.get('content-type')).toContain('text/html')
   expect(body).toContain('Smart Search Agent')
   expect(body).toContain('agent-demo-root')
+  expect(body).toContain('task-sidebar')
+  expect(body).toContain('chat-workspace')
+  expect(body).toContain('artifactPanel')
+  expect(body).toContain('workspace-header')
   expect(body).toContain('<h1>搜索智能体</h1>')
-  expect(body).toContain('实时执行视图')
-  expect(body).toContain('示例调研问题')
+  expect(body).toContain('可追溯对话')
+  expect(body).toContain('打开最近任务')
+  expect(body).toContain('recentTasksPanel')
+  expect(body).toContain('searchForm')
+  expect(body).not.toContain('演示')
+  expect(scriptBody).toContain('打开最近任务')
+  expect(scriptBody).toContain('平台抓取数据')
+  expect(scriptBody).toContain('artifact-list')
+  expect(scriptBody).not.toContain('演示')
 })
 
 test('GET /health and /api/ping are not exposed', async () => {
@@ -306,5 +319,239 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
       },
     ],
     requestId: 'req_search_detail',
+  })
+})
+
+test('GET /api/search/tasks returns recent demo tasks', async () => {
+  const searchService = {
+    async createTask() {
+      throw new Error('not used')
+    },
+    async getTask() {
+      throw new Error('not used')
+    },
+    async getTaskDetail() {
+      throw new Error('not used')
+    },
+    async listRecentTasks({ limit }) {
+      expect(limit).toBe(3)
+
+      return [
+        {
+          taskId: 'task_recent_001',
+          query: 'AI 视频生成工具',
+          status: 'completed_with_errors',
+          createdAt: '2026-04-30T03:00:00.000Z',
+          finishedAt: '2026-04-30T03:30:00.000Z',
+          itemCount: 4,
+          errorCount: 2,
+          wiki: {
+            pageCount: 8,
+            indexUrl: 'https://smart-search.local/data/tasks/task_recent_001/wiki/index.md',
+          },
+        },
+      ]
+    },
+  }
+  const app = createApp(createTestConfig(), { searchService })
+  const response = await app.request('http://localhost/api/search/tasks?limit=3', {
+    headers: {
+      'X-Request-Id': 'req_recent_tasks',
+    },
+  })
+  const body = await response.json()
+
+  expect(response.status).toBe(200)
+  expect(body).toEqual({
+    tasks: [
+      {
+        taskId: 'task_recent_001',
+        query: 'AI 视频生成工具',
+        status: 'completed_with_errors',
+        createdAt: '2026-04-30T03:00:00.000Z',
+        finishedAt: '2026-04-30T03:30:00.000Z',
+        itemCount: 4,
+        errorCount: 2,
+        wiki: {
+          pageCount: 8,
+          indexUrl: 'https://smart-search.local/data/tasks/task_recent_001/wiki/index.md',
+        },
+      },
+    ],
+    requestId: 'req_recent_tasks',
+  })
+})
+
+test('GET /api/search/:taskId/commands/:commandId returns command detail', async () => {
+  const searchService = {
+    async createTask() {
+      throw new Error('not used')
+    },
+    async getTask() {
+      throw new Error('not used')
+    },
+    async getTaskDetail() {
+      throw new Error('not used')
+    },
+    async getCommandDetail(taskId, commandId) {
+      expect(taskId).toBe('task_demo_001')
+      expect(commandId).toBe('cmd_detail_001')
+
+      return {
+        taskId,
+        commandId,
+        phase: 'detail',
+        source: 'google',
+        sourceKey: 'web.read',
+        keyword: null,
+        targetRef: 'https://example.com/agent',
+        status: 'succeeded',
+        argv: ['opencli', 'web', 'read', 'https://example.com/agent'],
+        exitCode: 0,
+        durationMs: 1200,
+        stdout: '{"title":"Agent"}',
+        stderr: '',
+      }
+    },
+  }
+  const app = createApp(createTestConfig(), { searchService })
+  const response = await app.request(
+    'http://localhost/api/search/task_demo_001/commands/cmd_detail_001',
+    {
+      headers: {
+        'X-Request-Id': 'req_command_detail',
+      },
+    }
+  )
+  const body = await response.json()
+
+  expect(response.status).toBe(200)
+  expect(body).toEqual({
+    taskId: 'task_demo_001',
+    commandId: 'cmd_detail_001',
+    phase: 'detail',
+    source: 'google',
+    sourceKey: 'web.read',
+    keyword: null,
+    targetRef: 'https://example.com/agent',
+    status: 'succeeded',
+    argv: ['opencli', 'web', 'read', 'https://example.com/agent'],
+    exitCode: 0,
+    durationMs: 1200,
+    stdout: '{"title":"Agent"}',
+    stderr: '',
+    requestId: 'req_command_detail',
+  })
+})
+
+test('GET /api/search/:taskId/commands/:commandId returns 404 when command is missing', async () => {
+  const searchService = {
+    async createTask() {
+      throw new Error('not used')
+    },
+    async getTask() {
+      throw new Error('not used')
+    },
+    async getTaskDetail() {
+      throw new Error('not used')
+    },
+    async getCommandDetail() {
+      return null
+    },
+  }
+  const app = createApp(createTestConfig(), { searchService })
+  const response = await app.request(
+    'http://localhost/api/search/task_demo_001/commands/cmd_missing',
+    {
+      headers: {
+        'X-Request-Id': 'req_command_missing',
+      },
+    }
+  )
+  const body = await response.json()
+
+  expect(response.status).toBe(404)
+  expect(body).toEqual({
+    code: 404,
+    message: 'COMMAND_NOT_FOUND',
+    requestId: 'req_command_missing',
+  })
+})
+
+test('GET /api/search/:taskId/final-answer returns a final answer summary', async () => {
+  const searchService = {
+    async createTask() {
+      throw new Error('not used')
+    },
+    async getTask() {
+      throw new Error('not used')
+    },
+    async getTaskDetail() {
+      throw new Error('not used')
+    },
+    async getFinalAnswer(taskId) {
+      expect(taskId).toBe('task_demo_001')
+
+      return {
+        taskId,
+        status: 'completed',
+        summary: '已完成调研并生成可追溯报告：AI 视频生成工具。',
+        highlights: [
+          {
+            title: 'Runway',
+            summary: 'Runway is a core video generation tool.',
+            url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/runway.md',
+          },
+        ],
+        metrics: {
+          itemCount: 3,
+          errorCount: 0,
+          wikiPageCount: 4,
+          satisfactionScore: 0.9,
+          coverageScore: 0.8,
+        },
+        links: [
+          {
+            label: '打开 Wiki 总览',
+            url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
+          },
+        ],
+      }
+    },
+  }
+  const app = createApp(createTestConfig(), { searchService })
+  const response = await app.request('http://localhost/api/search/task_demo_001/final-answer', {
+    headers: {
+      'X-Request-Id': 'req_final_answer',
+    },
+  })
+  const body = await response.json()
+
+  expect(response.status).toBe(200)
+  expect(body).toEqual({
+    taskId: 'task_demo_001',
+    status: 'completed',
+    summary: '已完成调研并生成可追溯报告：AI 视频生成工具。',
+    highlights: [
+      {
+        title: 'Runway',
+        summary: 'Runway is a core video generation tool.',
+        url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/runway.md',
+      },
+    ],
+    metrics: {
+      itemCount: 3,
+      errorCount: 0,
+      wikiPageCount: 4,
+      satisfactionScore: 0.9,
+      coverageScore: 0.8,
+    },
+    links: [
+      {
+        label: '打开 Wiki 总览',
+        url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
+      },
+    ],
+    requestId: 'req_final_answer',
   })
 })
