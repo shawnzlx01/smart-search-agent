@@ -4,3 +4,4 @@ node_modules
 data
 data-e2e-debug
 data-live-debug
+.superpowers/
