@@ -34,9 +34,10 @@ export function parseArtifactMarkdown(markdown, fallbackTitle) {
   const lines = normalizedMarkdown.split('\n')
   const titleLine = lines.find((line) => /^#\s+/.test(line))
   const contentHeadingIndex = lines.findIndex((line) => /^##\s*内容\s*$/.test(line.trim()))
+  const metadataLines = contentHeadingIndex >= 0 ? lines.slice(0, contentHeadingIndex) : lines
   const metadata = {}
 
-  for (const line of lines) {
+  for (const line of metadataLines) {
     const match = line.match(/^- ([^:：]+)[:：]\s*(.*)$/)
 
     if (match) {

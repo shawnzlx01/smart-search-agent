@@ -120,6 +120,17 @@ test('parseArtifactMarkdown falls back when markdown has no standard sections', 
   expect(getArtifactSourceUrl(detail)).toBe('')
 })
 
+test('parseArtifactMarkdown only parses metadata before content heading', () => {
+  const detail = parseArtifactMarkdown(
+    '# T\n\n- URL: https://header.example\n\n## 内容\n- URL: https://body.example\n正文',
+    'fallback'
+  )
+
+  expect(detail.metadata.URL).toBe('https://header.example')
+  expect(getArtifactSourceUrl(detail)).toBe('https://header.example')
+  expect(detail.body).toBe('- URL: https://body.example\n正文')
+})
+
 test('parseArtifactMarkdown preserves empty content sections', () => {
   const detail = parseArtifactMarkdown('# T\n\n## 内容\n', 'fallback')
 
