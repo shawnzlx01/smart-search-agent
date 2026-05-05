@@ -8,67 +8,107 @@
   </head>
   <body>
     <main id="agent-demo-root" class="app-shell">
-      <header class="topbar">
-        <div>
+      <aside class="task-sidebar" aria-label="Task navigation">
+        <div class="brand-block">
           <p class="eyebrow">Smart Search Agent</p>
           <h1>搜索智能体</h1>
+          <p class="tagline">可追溯对话：从问题、计划、命令、证据到最终报告，每一步都看得见。</p>
         </div>
-        <div class="topbar-status">
-          <span id="connectionStatus" class="status-pill">待命</span>
-          <span id="runtimeLabel" class="runtime">00:00</span>
-        </div>
-      </header>
 
-      <section class="stage">
-        <div id="messages" class="messages" aria-live="polite">
-          <article class="message assistant-message">
-            <div class="avatar">AI</div>
-            <div class="bubble">
-              <p class="message-kicker">实时执行视图</p>
-              <h2>我会把每一步真实执行过程汇报出来</h2>
-              <p>
-                输入调研问题后，我会实时展示搜索计划、执行命令、抓取结果、内容校验和报告生成过程。
-                页面会持续更新，适合长任务汇报和投屏演示。
-              </p>
-              <div class="welcome-grid">
-                <section class="welcome-card">
-                  <p class="section-label">示例调研问题</p>
-                  <button class="example-prompt" type="button" data-query="调研最近 AI Agent 搜索产品的市场动态">
-                    调研最近 AI Agent 搜索产品的市场动态
-                  </button>
-                  <button class="example-prompt" type="button" data-query="帮我整理 AI 视频生成工具的竞品和用户讨论">
-                    帮我整理 AI 视频生成工具的竞品和用户讨论
-                  </button>
-                </section>
-                <section class="welcome-card">
-                  <p class="section-label">演示中会看到</p>
-                  <ol class="preview-steps">
-                    <li><span></span>规划关键词、数据源和抓取策略</li>
-                    <li><span></span>持续显示命令、耗时和输出预览</li>
-                    <li><span></span>实时沉淀有效条目和最终报告</li>
-                  </ol>
-                </section>
+        <div class="sidebar-section">
+          <p class="section-label">新任务示例</p>
+          <div class="quick-actions">
+            <button class="example-prompt" type="button" data-query="调研最近 AI Agent 搜索产品的市场动态">
+              调研最近 AI Agent 搜索产品的市场动态
+            </button>
+            <button class="example-prompt" type="button" data-query="帮我整理 AI 视频生成工具的竞品和用户讨论">
+              帮我整理 AI 视频生成工具的竞品和用户讨论
+            </button>
+          </div>
+        </div>
+
+        <div class="sidebar-section">
+          <p class="section-label">打开任务</p>
+          <form id="historyForm" class="history-form">
+            <input id="taskIdInput" autocomplete="off" placeholder="输入已有 taskId">
+            <button type="submit">打开</button>
+          </form>
+        </div>
+
+        <div class="sidebar-section recent-section">
+          <div class="section-head">
+            <p class="section-label">最近任务</p>
+            <button id="recentTasksButton" class="ghost-button" type="button">打开最近任务</button>
+          </div>
+          <div id="recentTasksPanel" class="recent-panel" hidden></div>
+        </div>
+
+        <div class="current-task">
+          <p class="section-label">当前任务</p>
+          <span id="currentTaskLabel">尚未开始</span>
+        </div>
+      </aside>
+
+      <section class="chat-workspace" aria-label="Agent conversation workspace">
+        <header class="workspace-header">
+          <div>
+            <p class="eyebrow">Workspace</p>
+            <h2>可追溯对话</h2>
+          </div>
+          <div class="topbar-status">
+            <span id="connectionStatus" class="status-pill">待命</span>
+            <span id="runtimeLabel" class="runtime">00:00</span>
+          </div>
+        </header>
+
+        <section class="stage" aria-label="Agent conversation">
+          <div id="messages" class="messages" aria-live="polite">
+            <article class="message assistant-message">
+              <div class="avatar">AI</div>
+              <div class="bubble">
+                <p class="message-kicker">可追溯对话</p>
+                <h2>把 Agent 的真实执行过程讲清楚</h2>
+                <p>
+                  输入调研问题后，中间区域会展示规划、评估、命令执行、有效证据和最终回答。
+                  右侧会按平台整理爬取到的 markdown 数据，点击条目可查看完整详情。
+                </p>
               </div>
-            </div>
-          </article>
-        </div>
+            </article>
+          </div>
+        </section>
+
+        <section class="composer-wrap" aria-label="Search controls">
+          <form id="searchForm" class="composer">
+            <input
+              id="queryInput"
+              name="query"
+              autocomplete="off"
+              placeholder="输入一个调研问题，例如：帮我整理 AI 视频生成工具的竞品和用户讨论"
+            >
+            <button type="submit">发送</button>
+          </form>
+        </section>
       </section>
 
-      <section class="composer-wrap" aria-label="Search controls">
-        <form id="searchForm" class="composer">
-          <input
-            id="queryInput"
-            name="query"
-            autocomplete="off"
-            placeholder="输入一个调研问题，例如：调研最近 AI Agent 搜索产品的市场动态"
-          >
-          <button type="submit">发送</button>
-        </form>
-        <form id="historyForm" class="history-form">
-          <input id="taskIdInput" autocomplete="off" placeholder="打开已有 taskId">
-          <button type="submit">打开历史任务</button>
-        </form>
-      </section>
+      <aside id="artifactPanel" class="artifact-panel" aria-label="Crawled data">
+        <header class="artifact-panel-header">
+          <div>
+            <p class="eyebrow">Artifacts</p>
+            <h2 id="artifactPanelTitle">爬取数据</h2>
+          </div>
+          <button id="artifactBackButton" class="ghost-button artifact-back-button" type="button" hidden>
+            返回列表
+          </button>
+        </header>
+
+        <section id="artifactContent" class="artifact-content" aria-live="polite">
+          <div class="artifact-empty">
+            <p class="message-kicker">暂无数据</p>
+            <h2>等待爬取结果</h2>
+            <p>任务完成后，这里会按平台展示可打开的 markdown 抓取详情。</p>
+          </div>
+        </section>
+      </aside>
     </main>
     <script src="/assets/app.js" type="module"></script>
   </body>
