@@ -119,3 +119,14 @@ test('parseArtifactMarkdown falls back when markdown has no standard sections', 
   })
   expect(getArtifactSourceUrl(detail)).toBe('')
 })
+
+test('parseArtifactMarkdown preserves empty content sections', () => {
+  const detail = parseArtifactMarkdown('# T\n\n## 内容\n', 'fallback')
+
+  expect(detail).toEqual({
+    title: 'T',
+    metadata: {},
+    body: '',
+    raw: '# T\n\n## 内容\n',
+  })
+})

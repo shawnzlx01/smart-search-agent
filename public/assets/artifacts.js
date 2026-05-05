@@ -44,8 +44,10 @@ export function parseArtifactMarkdown(markdown, fallbackTitle) {
     }
   }
 
-  const bodyLines = contentHeadingIndex >= 0 ? lines.slice(contentHeadingIndex + 1) : lines
-  const body = bodyLines.join('\n').trim() || normalizedMarkdown.trim()
+  const body =
+    contentHeadingIndex >= 0
+      ? lines.slice(contentHeadingIndex + 1).join('\n').trim()
+      : normalizedMarkdown.trim()
 
   return {
     title: titleLine?.replace(/^#\s+/, '').trim() || fallbackTitle || '未命名证据',
