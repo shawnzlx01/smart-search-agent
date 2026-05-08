@@ -14,11 +14,20 @@ const DEFAULT_PROGRESS = {
 
 const DEFAULT_PUBLIC_BASE_URL = 'http://127.0.0.1:3000'
 const DEFAULT_PUBLIC_TASKS_PATH = '/data/tasks'
+const TASK_DIAGNOSTIC_ARTIFACTS = new Set(['evidence-package', 'rejected-items', 'score'])
 
 function cloneProgress(progress = {}) {
   return {
     ...DEFAULT_PROGRESS,
     ...progress,
+  }
+}
+
+function cloneDiagnostics(diagnostics = {}) {
+  return {
+    rejectedItems: Array.isArray(diagnostics.rejectedItems) ? diagnostics.rejectedItems : [],
+    evidencePackage: diagnostics.evidencePackage ?? null,
+    score: diagnostics.score ?? null,
   }
 }
 
@@ -45,8 +54,11 @@ function createTaskRecord({ taskId, query, requestId, now }) {
     traceEvents: [],
     activeNode: null,
     lastEventAt: now,
+    dataReadyAt: null,
+    reportStatus: 'pending',
     itemIndex: [],
     rejectedItemCount: 0,
+    diagnostics: cloneDiagnostics(),
     errors: [],
   }
 }
@@ -80,8 +92,83 @@ async function writeText(path, value) {
   await writeFile(path, value)
 }
 
+async function readJsonIfExists(path) {
+  try {
+    return await readJson(path)
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      return null
+    }
+
+    throw error
+  }
+}
+
 function normalizePlatformName(value) {
   return sanitizeFileSegment(value, 'unknown')
+}
+
+function normalizeDedupeUrl(value) {
+  const rawValue = String(value ?? '').trim()
+
+  if (!rawValue) {
+    return ''
+  }
+
+  try {
+    const url = new URL(rawValue)
+
+    url.hash = ''
+    url.hostname = url.hostname.toLowerCase()
+
+    if (url.pathname.length > 1) {
+      url.pathname = url.pathname.replace(/\/+$/g, '')
+    }
+
+    return url.toString()
+  } catch {
+    return rawValue.replace(/#.*$/g, '').replace(/\/+$/g, '')
+  }
+}
+
+function dedupeItems(items) {
+  const seenKeys = new Set()
+  const dedupedItems = []
+
+  for (const item of Array.isArray(items) ? items : []) {
+    const url = normalizeDedupeUrl(item?.url)
+    const key = url || item?.itemId || `${item?.sourceKey ?? ''}:${item?.title ?? ''}`
+
+    if (!key || seenKeys.has(key)) {
+      continue
+    }
+
+    seenKeys.add(key)
+    dedupedItems.push(item)
+  }
+
+  return dedupedItems
+}
+
+function setDiagnosticArtifact(taskRecord, name, value) {
+  taskRecord.diagnostics = cloneDiagnostics(taskRecord.diagnostics)
+
+  if (name === 'rejected-items') {
+    const entries = Array.isArray(value) ? value : []
+
+    taskRecord.diagnostics.rejectedItems = entries
+    taskRecord.rejectedItemCount = entries.length
+    return
+  }
+
+  if (name === 'evidence-package') {
+    taskRecord.diagnostics.evidencePackage = value ?? null
+    return
+  }
+
+  if (name === 'score') {
+    taskRecord.diagnostics.score = value ?? null
+  }
 }
 
 function normalizePublicBaseUrl(value) {
@@ -112,6 +199,14 @@ function pickMarkdownContent(item) {
   return pickPrimaryWikiContent(item) || '暂无正文内容'
 }
 
+function normalizeTitleKey(value) {
+  return String(value ?? '')
+    .trim()
+    .replace(/\.md$/i, '')
+    .replace(/\s+/g, ' ')
+    .toLocaleLowerCase()
+}
+
 function renderItemMarkdown(item) {
   const title = item.title?.trim() || 'Untitled'
   const author = item.author?.trim() || '未知'
@@ -136,6 +231,27 @@ function renderItemMarkdown(item) {
     content,
     '',
   ].join('\n')
+}
+
+function parseItemMarkdownMetadata(markdown) {
+  const lines = String(markdown ?? '').replace(/\r\n/g, '\n').split('\n')
+  const contentHeadingIndex = lines.findIndex((line) => /^##\s*内容\s*$/.test(line.trim()))
+  const metadataLines = contentHeadingIndex >= 0 ? lines.slice(0, contentHeadingIndex) : lines
+  const titleLine = metadataLines.find((line) => /^#\s+/.test(line))
+  const metadata = {}
+
+  for (const line of metadataLines) {
+    const match = line.match(/^- ([^:：]+)[:：]\s*(.*)$/)
+
+    if (match) {
+      metadata[match[1].trim()] = match[2].trim()
+    }
+  }
+
+  return {
+    title: titleLine?.replace(/^#\s+/, '').trim() ?? '',
+    url: metadata.URL ?? metadata.url ?? '',
+  }
 }
 
 export function createTaskStore({
@@ -258,10 +374,13 @@ export function createTaskStore({
         : []
       taskRecord.activeNode = taskRecord.activeNode ?? null
       taskRecord.lastEventAt = taskRecord.lastEventAt ?? taskRecord.updatedAt ?? taskRecord.createdAt ?? null
+      taskRecord.dataReadyAt = taskRecord.dataReadyAt ?? null
+      taskRecord.reportStatus = taskRecord.reportStatus ?? 'pending'
       taskRecord.itemIndex = Array.isArray(taskRecord.itemIndex) ? taskRecord.itemIndex : []
       taskRecord.rejectedItemCount = Number.isInteger(taskRecord.rejectedItemCount)
         ? taskRecord.rejectedItemCount
         : 0
+      taskRecord.diagnostics = cloneDiagnostics(taskRecord.diagnostics)
       taskRecord.errors = Array.isArray(taskRecord.errors) ? taskRecord.errors : []
 
       return taskRecord
@@ -303,10 +422,13 @@ export function createTaskStore({
     nextTaskRecord.activeNode = nextTaskRecord.activeNode ?? null
     nextTaskRecord.lastEventAt =
       nextTaskRecord.lastEventAt ?? nextTaskRecord.updatedAt ?? nextTaskRecord.createdAt ?? null
+    nextTaskRecord.dataReadyAt = nextTaskRecord.dataReadyAt ?? null
+    nextTaskRecord.reportStatus = nextTaskRecord.reportStatus ?? 'pending'
     nextTaskRecord.itemIndex = Array.isArray(nextTaskRecord.itemIndex) ? nextTaskRecord.itemIndex : []
     nextTaskRecord.rejectedItemCount = Number.isInteger(nextTaskRecord.rejectedItemCount)
       ? nextTaskRecord.rejectedItemCount
       : 0
+    nextTaskRecord.diagnostics = cloneDiagnostics(nextTaskRecord.diagnostics)
     nextTaskRecord.errors = Array.isArray(nextTaskRecord.errors) ? nextTaskRecord.errors : []
 
     await writeJson(getTaskPath(taskId), nextTaskRecord)
@@ -331,24 +453,32 @@ export function createTaskStore({
   }
 
   async function writeItems(taskId, items) {
-    const itemsBySource = (Array.isArray(items) ? items : [])
+    const itemsBySource = dedupeItems(items)
       .filter((item) => hasPrimaryWikiContent(item))
       .reduce((accumulator, item) => {
-      const source = normalizePlatformName(item.source)
-      const entries = accumulator.get(source) ?? []
-      entries.push(item)
-      accumulator.set(source, entries)
-      return accumulator
+        const source = normalizePlatformName(item.source)
+        const entries = accumulator.get(source) ?? []
+
+        entries.push(item)
+        accumulator.set(source, entries)
+        return accumulator
       }, new Map())
 
-    for (const [source, sourceItems] of itemsBySource.entries()) {
-      const usedNames = await getExistingMarkdownNames(taskId, source)
+    await Promise.all(
+      Array.from(itemsBySource.entries()).map(async ([source, sourceItems]) => {
+        const platformDir = getPlatformDir(taskId, source)
+        const usedNames = await getExistingMarkdownNames(taskId, source)
+        const files = sourceItems.map((item) => ({
+          fileName: buildUniqueMarkdownName(usedNames, item.title),
+          content: renderItemMarkdown(item),
+        }))
 
-      for (const item of sourceItems) {
-        const fileName = buildUniqueMarkdownName(usedNames, item.title)
-        await writeText(join(getPlatformDir(taskId, source), fileName), renderItemMarkdown(item))
-      }
-    }
+        await mkdir(platformDir, { recursive: true })
+        await Promise.all(
+          files.map((file) => writeFile(join(platformDir, file.fileName), file.content))
+        )
+      })
+    )
   }
 
   async function appendError(taskId, errorEntry) {
@@ -361,9 +491,9 @@ export function createTaskStore({
   async function writeWikiArtifacts(taskId, wikiArtifacts) {
     const pages = Array.isArray(wikiArtifacts?.pages) ? wikiArtifacts.pages : []
 
-    for (const page of pages) {
-      await writeText(getWikiPath(taskId, page.relativePath), page.content)
-    }
+    await Promise.all(
+      pages.map((page) => writeText(getWikiPath(taskId, page.relativePath), page.content))
+    )
 
     const manifestPages = pages.map((page) => ({
       title: page.title,
@@ -390,6 +520,15 @@ export function createTaskStore({
   }
 
   async function writeRunArtifact(taskId, name, value, format = 'json') {
+    if (format === 'json' && TASK_DIAGNOSTIC_ARTIFACTS.has(name)) {
+      await updateTask(taskId, (taskRecord) => {
+        setDiagnosticArtifact(taskRecord, name, value)
+        return taskRecord
+      })
+
+      return buildPublicUrl(taskId, 'task.json')
+    }
+
     const fileName = format === 'text' ? `${name}.md` : `${name}.json`
     const artifactPath = getRunArtifactPath(taskId, fileName)
 
@@ -405,10 +544,8 @@ export function createTaskStore({
   async function writeRejectedItems(taskId, rejectedItems) {
     const entries = Array.isArray(rejectedItems) ? rejectedItems : []
 
-    await writeRunArtifact(taskId, 'rejected-items', entries)
-
     return updateTask(taskId, (taskRecord) => {
-      taskRecord.rejectedItemCount = entries.length
+      setDiagnosticArtifact(taskRecord, 'rejected-items', entries)
       return taskRecord
     })
   }
@@ -521,6 +658,282 @@ export function createTaskStore({
     return platforms.sort((left, right) => left.platform.localeCompare(right.platform))
   }
 
+  async function buildItemArtifactLookup(taskId, platforms) {
+    const byUrl = new Map()
+    const bySourceTitle = new Map()
+
+    await Promise.all(
+      (Array.isArray(platforms) ? platforms : []).flatMap((platform) =>
+        platform.files
+          .filter((file) => file.fileType === 'markdown' && file.url)
+          .map(async (file) => {
+            const markdown = await readFile(join(getPlatformDir(taskId, platform.platform), file.name), 'utf8')
+            const metadata = parseItemMarkdownMetadata(markdown)
+            const artifact = {
+              artifactName: file.name,
+              artifactUrl: file.url,
+            }
+            const normalizedUrl = normalizeDedupeUrl(metadata.url)
+            const titleKey = normalizeTitleKey(metadata.title || file.name)
+            const sourceTitleKey = `${normalizePlatformName(platform.platform)}:${titleKey}`
+
+            if (normalizedUrl) {
+              byUrl.set(normalizedUrl, artifact)
+            }
+
+            if (titleKey) {
+              bySourceTitle.set(sourceTitleKey, artifact)
+            }
+          })
+      )
+    )
+
+    return {
+      get(item) {
+        const normalizedUrl = normalizeDedupeUrl(item?.url)
+
+        if (normalizedUrl && byUrl.has(normalizedUrl)) {
+          return byUrl.get(normalizedUrl)
+        }
+
+        const titleKey = `${normalizePlatformName(item?.source)}:${normalizeTitleKey(item?.title)}`
+        return bySourceTitle.get(titleKey) ?? null
+      },
+    }
+  }
+
+  function getTaskSortTime(taskRecord) {
+    const timestamp =
+      taskRecord.finishedAt ??
+      taskRecord.lastEventAt ??
+      taskRecord.updatedAt ??
+      taskRecord.createdAt ??
+      ''
+    const time = Date.parse(timestamp)
+
+    return Number.isNaN(time) ? 0 : time
+  }
+
+  function parseTimestampMs(value) {
+    const time = Date.parse(value ?? '')
+
+    return Number.isNaN(time) ? null : time
+  }
+
+  function durationBetween(startedAt, finishedAt) {
+    const startedAtMs = parseTimestampMs(startedAt)
+    const finishedAtMs = parseTimestampMs(finishedAt)
+
+    if (startedAtMs === null || finishedAtMs === null) {
+      return null
+    }
+
+    return Math.max(0, finishedAtMs - startedAtMs)
+  }
+
+  function normalizeTimingNode(event) {
+    return {
+      node: event?.node ?? null,
+      attempt: event?.attempt ?? null,
+      status: event?.status ?? null,
+      durationMs: Number.isFinite(event?.durationMs) ? event.durationMs : null,
+    }
+  }
+
+  function buildTimingSummary(taskRecord) {
+    const startedAt = taskRecord.startedAt ?? taskRecord.createdAt ?? null
+    const compileWikiEvent = (Array.isArray(taskRecord.traceEvents) ? taskRecord.traceEvents : [])
+      .filter((event) => event?.node === 'compileWiki' && Number.isFinite(event.durationMs))
+      .at(-1)
+
+    return {
+      totalMs: durationBetween(startedAt, taskRecord.finishedAt),
+      dataReadyMs: durationBetween(startedAt, taskRecord.dataReadyAt),
+      wikiMs: Number.isFinite(compileWikiEvent?.durationMs)
+        ? compileWikiEvent.durationMs
+        : durationBetween(taskRecord.dataReadyAt, taskRecord.finishedAt),
+      nodes: (Array.isArray(taskRecord.traceEvents) ? taskRecord.traceEvents : [])
+        .filter((event) => event?.status && event?.status !== 'started')
+        .map(normalizeTimingNode),
+    }
+  }
+
+  async function listRecentTasks({ limit = 5 } = {}) {
+    let entries
+
+    try {
+      entries = await readdir(getTasksDir(), { withFileTypes: true })
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        return []
+      }
+
+      throw error
+    }
+
+    const tasks = []
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue
+      }
+
+      const taskRecord = await getTask(entry.name)
+
+      if (!taskRecord) {
+        continue
+      }
+
+      const manifest = await readWikiManifest(taskRecord.taskId)
+      const workspaceReady =
+        ['completed', 'completed_with_errors'].includes(taskRecord.status) &&
+        Boolean(manifest?.entryPage?.publicUrl)
+
+      tasks.push({
+        workspaceReady,
+        sortTime: getTaskSortTime(taskRecord),
+        taskId: taskRecord.taskId,
+        query: taskRecord.query,
+        status: taskRecord.status,
+        createdAt: taskRecord.createdAt ?? null,
+        finishedAt: taskRecord.finishedAt ?? null,
+        dataReadyAt: taskRecord.dataReadyAt ?? null,
+        reportStatus: taskRecord.reportStatus ?? 'pending',
+        itemCount: taskRecord.itemIndex.length,
+        errorCount: taskRecord.errors.length,
+        timing: buildTimingSummary(taskRecord),
+        wiki: {
+          pageCount: manifest?.pageCount ?? 0,
+          indexUrl: manifest?.entryPage?.publicUrl ?? null,
+        },
+      })
+    }
+
+    return tasks
+      .sort((left, right) => {
+        if (left.workspaceReady !== right.workspaceReady) {
+          return left.workspaceReady ? -1 : 1
+        }
+
+        return right.sortTime - left.sortTime
+      })
+      .slice(0, Math.max(0, limit))
+      .map(({ workspaceReady, sortTime, ...task }) => task)
+  }
+
+  function normalizeCommandDetail(taskId, command) {
+    return {
+      taskId,
+      commandId: command.commandId ?? null,
+      phase: command.phase ?? null,
+      source: command.source ?? null,
+      sourceKey: command.sourceKey ?? null,
+      keyword: command.keyword ?? null,
+      targetRef: command.targetRef ?? null,
+      status: command.status ?? null,
+      argv: Array.isArray(command.argv) ? command.argv : [],
+      exitCode: Number.isInteger(command.exitCode) ? command.exitCode : null,
+      durationMs: Number.isFinite(command.durationMs) ? command.durationMs : null,
+      stdout: typeof command.stdout === 'string' ? command.stdout : '',
+      stderr: typeof command.stderr === 'string' ? command.stderr : '',
+    }
+  }
+
+  async function getCommandDetail(taskId, commandId) {
+    const taskRecord = await getTask(taskId)
+
+    if (!taskRecord || !commandId) {
+      return null
+    }
+
+    const command = [
+      ...(Array.isArray(taskRecord.discoveryCommands) ? taskRecord.discoveryCommands : []),
+      ...(Array.isArray(taskRecord.detailCommands) ? taskRecord.detailCommands : []),
+    ].find((entry) => entry?.commandId === commandId)
+
+    return command ? normalizeCommandDetail(taskId, command) : null
+  }
+
+  function buildFinalAnswerSummary(taskRecord, wikiPageCount, itemCount, errorCount) {
+    if (taskRecord.status === 'failed') {
+      return `任务未能完成：${taskRecord.query}。当前保留 ${itemCount} 条有效证据、${wikiPageCount} 个 Wiki 页面，并记录 ${errorCount} 个错误或重试。`
+    }
+
+    return `已完成调研并生成最终回答：${taskRecord.query}。当前任务产出 ${itemCount} 条有效证据、${wikiPageCount} 个 Wiki 页面，执行中记录 ${errorCount} 个错误或重试。`
+  }
+
+  function buildFinalAnswerHighlights(manifest, itemIndex) {
+    const pages = Array.isArray(manifest?.pages) ? manifest.pages : []
+    const highlightPages = pages
+      .filter((page) => page?.pageType !== 'index' && page?.summary)
+      .slice(0, 4)
+
+    if (highlightPages.length > 0) {
+      return highlightPages.map((page) => ({
+        title: page.title,
+        summary: page.summary,
+        url: page.publicUrl ?? null,
+      }))
+    }
+
+    return (Array.isArray(itemIndex) ? itemIndex : []).slice(0, 4).map((item) => ({
+      title: item.title ?? '未命名证据',
+      summary: [item.source, item.sourceKey, item.detailStatus].filter(Boolean).join(' · '),
+      url: item.url ?? null,
+    }))
+  }
+
+  function buildFinalAnswerLinks(manifest) {
+    const links = []
+
+    if (manifest?.entryPage?.publicUrl) {
+      links.push({
+        label: '打开 Wiki 总览',
+        url: manifest.entryPage.publicUrl,
+      })
+    }
+
+    if (manifest?.overviewPage?.publicUrl) {
+      links.push({
+        label: '打开 Overview',
+        url: manifest.overviewPage.publicUrl,
+      })
+    }
+
+    return links
+  }
+
+  async function getFinalAnswer(taskId) {
+    const taskRecord = await getTask(taskId)
+
+    if (!taskRecord) {
+      return null
+    }
+
+    const manifest = await readWikiManifest(taskId)
+    const score =
+      taskRecord.diagnostics?.score ??
+      (await readJsonIfExists(getRunArtifactPath(taskId, 'score.json')))
+    const itemCount = taskRecord.itemIndex.length
+    const errorCount = taskRecord.errors.length
+    const wikiPageCount = manifest?.pageCount ?? 0
+
+    return {
+      taskId: taskRecord.taskId,
+      status: taskRecord.status,
+      summary: buildFinalAnswerSummary(taskRecord, wikiPageCount, itemCount, errorCount),
+      highlights: buildFinalAnswerHighlights(manifest, taskRecord.itemIndex),
+      metrics: {
+        itemCount,
+        errorCount,
+        wikiPageCount,
+        satisfactionScore: score?.satisfactionScore ?? null,
+        coverageScore: score?.coverageScore ?? null,
+      },
+      links: buildFinalAnswerLinks(manifest),
+    }
+  }
+
   async function getTaskSummary(taskId) {
     const taskRecord = await getTask(taskId)
 
@@ -534,6 +947,8 @@ export function createTaskStore({
       progress: cloneProgress(taskRecord.progress),
       activeNode: taskRecord.activeNode ?? null,
       lastEventAt: taskRecord.lastEventAt ?? null,
+      dataReadyAt: taskRecord.dataReadyAt ?? null,
+      reportStatus: taskRecord.reportStatus ?? 'pending',
       planSummary: buildPlanSummary(taskRecord),
       errorCount: taskRecord.errors.length,
       itemCount: taskRecord.itemIndex.length,
@@ -549,6 +964,8 @@ export function createTaskStore({
     }
 
     const manifest = await readWikiManifest(taskId)
+    const platforms = await listPlatforms(taskId)
+    const itemArtifacts = await buildItemArtifactLookup(taskId, platforms)
 
     return {
       taskId: taskRecord.taskId,
@@ -557,20 +974,29 @@ export function createTaskStore({
       createdAt: taskRecord.createdAt ?? null,
       startedAt: taskRecord.startedAt ?? null,
       finishedAt: taskRecord.finishedAt ?? null,
+      dataReadyAt: taskRecord.dataReadyAt ?? null,
+      reportStatus: taskRecord.reportStatus ?? 'pending',
       progress: cloneProgress(taskRecord.progress),
       activeNode: taskRecord.activeNode ?? null,
       lastEventAt: taskRecord.lastEventAt ?? null,
       itemCount: taskRecord.itemIndex.length,
       errorCount: taskRecord.errors.length,
-      items: taskRecord.itemIndex.map((item) => ({
-        itemId: item.itemId ?? null,
-        source: item.source ?? null,
-        sourceKey: item.sourceKey ?? null,
-        title: item.title ?? null,
-        url: item.url ?? null,
-        detailStatus: item.detailStatus ?? null,
-      })),
-      platforms: await listPlatforms(taskId),
+      timing: buildTimingSummary(taskRecord),
+      items: taskRecord.itemIndex.map((item) => {
+        const artifact = itemArtifacts.get(item)
+
+        return {
+          itemId: item.itemId ?? null,
+          source: item.source ?? null,
+          sourceKey: item.sourceKey ?? null,
+          title: item.title ?? null,
+          url: item.url ?? null,
+          detailStatus: item.detailStatus ?? null,
+          artifactName: artifact?.artifactName ?? null,
+          artifactUrl: artifact?.artifactUrl ?? null,
+        }
+      }),
+      platforms,
       wiki: {
         indexUrl: manifest?.entryPage?.publicUrl ?? null,
         overviewUrl: manifest?.overviewPage?.publicUrl ?? null,
@@ -589,10 +1015,13 @@ export function createTaskStore({
   return {
     appendError,
     createTask,
+    getCommandDetail,
+    getFinalAnswer,
     getTask,
     getTaskDetail,
     getTaskDir,
     getWikiDir,
+    listRecentTasks,
     getTaskSummary,
     getTaskPath,
     updateTask,

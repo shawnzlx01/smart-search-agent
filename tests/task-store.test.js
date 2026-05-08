@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { access, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createTaskStore } from '../src/lib/task-store.js'
@@ -11,6 +11,15 @@ async function withTempDir(run) {
     await run(dir)
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+}
+
+async function exists(path) {
+  try {
+    await access(path)
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -73,6 +82,8 @@ test('task summary and detail expose normalized status fields', async () => {
       createdAt: task.createdAt,
       startedAt: null,
       finishedAt: null,
+      dataReadyAt: null,
+      reportStatus: 'pending',
       progress: {
         phase: 'queued',
         discoveryTotal: 0,
@@ -85,6 +96,12 @@ test('task summary and detail expose normalized status fields', async () => {
       lastEventAt: task.createdAt,
       itemCount: 0,
       errorCount: 0,
+      timing: {
+        totalMs: null,
+        dataReadyMs: null,
+        wikiMs: null,
+        nodes: [],
+      },
       items: [],
       platforms: [],
       wiki: {
@@ -97,7 +114,7 @@ test('task summary and detail expose normalized status fields', async () => {
   })
 })
 
-test('task detail exposes item index for the demo UI', async () => {
+test('task detail exposes item index for the product workspace', async () => {
   await withTempDir(async (dataDir) => {
     const taskStore = createTaskStore({
       dataDir,
@@ -133,6 +150,66 @@ test('task detail exposes item index for the demo UI', async () => {
         title: 'AI Agent 搜索产品更新',
         url: 'https://example.com/agent-search',
         detailStatus: 'fetched',
+        artifactName: null,
+        artifactUrl: null,
+      },
+    ])
+  })
+})
+
+test('task detail maps item index entries to persisted article markdown by source url', async () => {
+  await withTempDir(async (dataDir) => {
+    const taskStore = createTaskStore({
+      dataDir,
+      generateTaskId: () => 'task_demo_item_artifact_url',
+    })
+    const task = await taskStore.createTask({
+      query: 'AI Agent 搜索产品',
+      requestId: 'req_task_item_artifact_url',
+    })
+    const item = {
+      itemId: 'item_001',
+      source: 'demo',
+      sourceKey: 'demo.article',
+      contentType: 'article',
+      title: 'AI/Agent: Demo?',
+      url: 'https://example.com/agent-search?utm=demo#section',
+      author: 'OpenAI',
+      publishedAt: '2026-05-06',
+      detailStatus: 'succeeded',
+      articleContent: 'AI Agent 搜索产品正文内容',
+      transcript: null,
+    }
+
+    await taskStore.writeItems(task.taskId, [item])
+    await taskStore.updateTask(task.taskId, (taskRecord) => {
+      taskRecord.status = 'completed'
+      taskRecord.itemIndex = [
+        {
+          itemId: item.itemId,
+          source: item.source,
+          sourceKey: item.sourceKey,
+          title: item.title,
+          url: item.url,
+          detailStatus: item.detailStatus,
+        },
+      ]
+      return taskRecord
+    })
+
+    const detail = await taskStore.getTaskDetail(task.taskId)
+
+    expect(detail.items).toEqual([
+      {
+        itemId: 'item_001',
+        source: 'demo',
+        sourceKey: 'demo.article',
+        title: 'AI/Agent: Demo?',
+        url: 'https://example.com/agent-search?utm=demo#section',
+        detailStatus: 'succeeded',
+        artifactName: 'AI Agent Demo.md',
+        artifactUrl:
+          'http://127.0.0.1:3000/data/tasks/task_demo_item_artifact_url/demo/AI%20Agent%20Demo.md',
       },
     ])
   })
@@ -310,15 +387,12 @@ test('task store writes rejected item decisions and exposes rejection counts', a
     ])
 
     const summary = await taskStore.getTaskSummary(task.taskId)
-    const rejectedItems = JSON.parse(
-      await readFile(
-        join(dataDir, 'tasks', task.taskId, 'run', 'rejected-items.json'),
-        'utf8'
-      )
-    )
+    const storedTask = await taskStore.getTask(task.taskId)
+    const runDirExists = await exists(join(dataDir, 'tasks', task.taskId, 'run'))
 
     expect(summary.rejectedItemCount).toBe(1)
-    expect(rejectedItems).toEqual([
+    expect(runDirExists).toBe(false)
+    expect(storedTask.diagnostics.rejectedItems).toEqual([
       expect.objectContaining({
         itemId: 'item_rejected_1',
         source: 'weibo',
@@ -373,15 +447,12 @@ test('task store replaces rejected item decisions on repeated writes', async () 
     ])
 
     const summary = await taskStore.getTaskSummary(task.taskId)
-    const rejectedItems = JSON.parse(
-      await readFile(
-        join(dataDir, 'tasks', task.taskId, 'run', 'rejected-items.json'),
-        'utf8'
-      )
-    )
+    const storedTask = await taskStore.getTask(task.taskId)
+    const runDirExists = await exists(join(dataDir, 'tasks', task.taskId, 'run'))
 
     expect(summary.rejectedItemCount).toBe(2)
-    expect(rejectedItems).toEqual([
+    expect(runDirExists).toBe(false)
+    expect(storedTask.diagnostics.rejectedItems).toEqual([
       expect.objectContaining({
         itemId: 'item_rejected_1',
         reasons: ['PRIMARY_CONTENT_MISSING'],
@@ -659,6 +730,8 @@ test('task detail omits run artifacts and validation internals', async () => {
       createdAt: task.createdAt,
       startedAt: null,
       finishedAt: null,
+      dataReadyAt: null,
+      reportStatus: 'pending',
       progress: {
         phase: 'queued',
         discoveryTotal: 0,
@@ -671,6 +744,19 @@ test('task detail omits run artifacts and validation internals', async () => {
       lastEventAt: task.createdAt,
       itemCount: 0,
       errorCount: 0,
+      timing: {
+        totalMs: null,
+        dataReadyMs: null,
+        wikiMs: null,
+        nodes: [
+          {
+            node: 'planner',
+            attempt: null,
+            status: 'completed',
+            durationMs: null,
+          },
+        ],
+      },
       items: [],
       platforms: [],
       wiki: {
@@ -679,6 +765,308 @@ test('task detail omits run artifacts and validation internals', async () => {
         pageCount: 0,
         pages: [],
       },
+    })
+  })
+})
+
+test('task detail exposes data-ready and wiki timing fields', async () => {
+  await withTempDir(async (dataDir) => {
+    const taskStore = createTaskStore({
+      dataDir,
+      generateTaskId: () => 'task_timing_fields',
+    })
+    const task = await taskStore.createTask({
+      query: 'AI Agent 行业资讯',
+      requestId: 'req_timing_fields',
+    })
+
+    await taskStore.updateTask(task.taskId, (taskRecord) => {
+      taskRecord.startedAt = '2026-05-06T01:00:00.000Z'
+      taskRecord.dataReadyAt = '2026-05-06T01:03:00.000Z'
+      taskRecord.finishedAt = '2026-05-06T01:05:30.000Z'
+      taskRecord.reportStatus = 'completed'
+      taskRecord.traceEvents = [
+        {
+          node: 'runDetail',
+          attempt: null,
+          status: 'completed',
+          durationMs: 120000,
+        },
+        {
+          node: 'compileWiki',
+          attempt: null,
+          status: 'completed',
+          durationMs: 150000,
+        },
+      ]
+      return taskRecord
+    })
+
+    const detail = await taskStore.getTaskDetail(task.taskId)
+    const summary = await taskStore.getTaskSummary(task.taskId)
+
+    expect(summary.dataReadyAt).toBe('2026-05-06T01:03:00.000Z')
+    expect(summary.reportStatus).toBe('completed')
+    expect(detail.dataReadyAt).toBe('2026-05-06T01:03:00.000Z')
+    expect(detail.reportStatus).toBe('completed')
+    expect(detail.timing).toEqual({
+      totalMs: 330000,
+      dataReadyMs: 180000,
+      wikiMs: 150000,
+      nodes: [
+        {
+          node: 'runDetail',
+          attempt: null,
+          status: 'completed',
+          durationMs: 120000,
+        },
+        {
+          node: 'compileWiki',
+          attempt: null,
+          status: 'completed',
+          durationMs: 150000,
+        },
+      ],
+    })
+  })
+})
+
+test('task store lists recent workspace tasks with wiki metadata first', async () => {
+  await withTempDir(async (dataDir) => {
+    const taskIds = ['task_recent_old', 'task_recent_new']
+    let cursor = 0
+    const taskStore = createTaskStore({
+      dataDir,
+      publicBaseUrl: 'https://smart-search.local',
+      generateTaskId: () => taskIds[cursor++],
+    })
+    const oldTask = await taskStore.createTask({
+      query: '旧任务',
+      requestId: 'req_old',
+    })
+    const newTask = await taskStore.createTask({
+      query: '新任务',
+      requestId: 'req_new',
+    })
+
+    await taskStore.updateTask(oldTask.taskId, (taskRecord) => {
+      taskRecord.status = 'completed_with_errors'
+      taskRecord.finishedAt = '2026-04-29T09:00:00.000Z'
+      taskRecord.itemIndex = [{ itemId: 'item_old', source: 'demo' }]
+      taskRecord.errors = [{ code: 'DEMO_ERROR', message: 'old error' }]
+      return taskRecord
+    })
+    await taskStore.updateTask(newTask.taskId, (taskRecord) => {
+      taskRecord.status = 'completed'
+      taskRecord.startedAt = '2026-04-30T08:50:00.000Z'
+      taskRecord.finishedAt = '2026-04-30T09:00:00.000Z'
+      taskRecord.dataReadyAt = '2026-04-30T08:55:00.000Z'
+      taskRecord.reportStatus = 'completed'
+      taskRecord.itemIndex = [
+        { itemId: 'item_new_1', source: 'demo' },
+        { itemId: 'item_new_2', source: 'demo' },
+      ]
+      return taskRecord
+    })
+    await taskStore.writeWikiArtifacts(oldTask.taskId, {
+      pages: [
+        {
+          title: 'Old Index',
+          pageType: 'index',
+          summary: '旧任务摘要',
+          relativePath: 'index.md',
+          content: '# Old\n',
+        },
+      ],
+    })
+    await taskStore.writeWikiArtifacts(newTask.taskId, {
+      pages: [
+        {
+          title: 'New Index',
+          pageType: 'index',
+          summary: '新任务摘要',
+          relativePath: 'index.md',
+          content: '# New\n',
+        },
+      ],
+    })
+
+    const recentTasks = await taskStore.listRecentTasks({ limit: 1 })
+
+    expect(recentTasks).toEqual([
+      {
+        taskId: newTask.taskId,
+        query: '新任务',
+        status: 'completed',
+        createdAt: newTask.createdAt,
+        finishedAt: '2026-04-30T09:00:00.000Z',
+        dataReadyAt: '2026-04-30T08:55:00.000Z',
+        reportStatus: 'completed',
+        itemCount: 2,
+        errorCount: 0,
+        timing: {
+          totalMs: 600000,
+          dataReadyMs: 300000,
+          wikiMs: 300000,
+          nodes: [],
+        },
+        wiki: {
+          pageCount: 1,
+          indexUrl: 'https://smart-search.local/data/tasks/task_recent_new/wiki/index.md',
+        },
+      },
+    ])
+  })
+})
+
+test('task store returns full command output by command id', async () => {
+  await withTempDir(async (dataDir) => {
+    const taskStore = createTaskStore({
+      dataDir,
+      generateTaskId: () => 'task_command_detail',
+    })
+    const task = await taskStore.createTask({
+      query: 'AI Agent 命令详情',
+      requestId: 'req_command_detail',
+    })
+
+    await taskStore.updateTask(task.taskId, (taskRecord) => {
+      taskRecord.discoveryCommands = [
+        {
+          commandId: 'cmd_discovery_001',
+          phase: 'discovery',
+          source: 'google',
+          sourceKey: 'google.search',
+          keyword: 'AI Agent',
+          targetRef: null,
+          status: 'succeeded',
+          argv: ['opencli', 'google', 'search', 'AI Agent', '-f', 'json'],
+          exitCode: 0,
+          durationMs: 1234,
+          stdout: '[{"title":"AI Agent"}]',
+          stderr: '',
+        },
+      ]
+      taskRecord.detailCommands = [
+        {
+          commandId: 'cmd_detail_001',
+          phase: 'detail',
+          source: 'google',
+          sourceKey: 'web.read',
+          keyword: null,
+          targetRef: 'https://example.com/agent',
+          status: 'failed',
+          argv: ['opencli', 'web', 'read', 'https://example.com/agent'],
+          exitCode: 1,
+          durationMs: 4321,
+          stdout: '',
+          stderr: 'read failed',
+        },
+      ]
+      return taskRecord
+    })
+
+    const command = await taskStore.getCommandDetail(task.taskId, 'cmd_detail_001')
+    const missingCommand = await taskStore.getCommandDetail(task.taskId, 'cmd_missing')
+
+    expect(command).toEqual({
+      taskId: task.taskId,
+      commandId: 'cmd_detail_001',
+      phase: 'detail',
+      source: 'google',
+      sourceKey: 'web.read',
+      keyword: null,
+      targetRef: 'https://example.com/agent',
+      status: 'failed',
+      argv: ['opencli', 'web', 'read', 'https://example.com/agent'],
+      exitCode: 1,
+      durationMs: 4321,
+      stdout: '',
+      stderr: 'read failed',
+    })
+    expect(missingCommand).toBeNull()
+  })
+})
+
+test('task store builds a final answer from wiki summaries and run metrics', async () => {
+  await withTempDir(async (dataDir) => {
+    const taskStore = createTaskStore({
+      dataDir,
+      publicBaseUrl: 'https://smart-search.local',
+      generateTaskId: () => 'task_final_answer',
+    })
+    const task = await taskStore.createTask({
+      query: '帮我整理 AI 视频生成工具',
+      requestId: 'req_final_answer',
+    })
+
+    await taskStore.updateTask(task.taskId, (taskRecord) => {
+      taskRecord.status = 'completed_with_errors'
+      taskRecord.finishedAt = '2026-04-30T10:00:00.000Z'
+      taskRecord.itemIndex = [
+        {
+          itemId: 'item_001',
+          source: 'google',
+          sourceKey: 'google.search',
+          title: 'AI video generators list',
+          url: 'https://example.com/tools',
+          detailStatus: 'fetched',
+        },
+      ]
+      taskRecord.errors = [{ code: 'DEMO_ERROR', message: 'Some source failed' }]
+      return taskRecord
+    })
+    await taskStore.writeWikiArtifacts(task.taskId, {
+      pages: [
+        {
+          title: 'Knowledge Wiki',
+          pageType: 'index',
+          summary: '入口页摘要',
+          relativePath: 'index.md',
+          content: '# Index\n',
+        },
+        {
+          title: 'AI video generation tools category',
+          pageType: 'concept',
+          summary: 'The directory includes text-to-video, avatar video, editing, Runway, Pika, Synthesia, Sora, Kling AI, and Veo 3.',
+          relativePath: 'concepts/ai-video-generation-tools.md',
+          content: '# Tools\n',
+        },
+      ],
+    })
+    await taskStore.writeRunArtifact(task.taskId, 'score', {
+      itemCount: 1,
+      errorCount: 1,
+      satisfactionScore: 0.72,
+      coverageScore: 0.64,
+    })
+
+    const finalAnswer = await taskStore.getFinalAnswer(task.taskId)
+
+    expect(finalAnswer).toEqual({
+      taskId: task.taskId,
+      status: 'completed_with_errors',
+      summary: '已完成调研并生成最终回答：帮我整理 AI 视频生成工具。当前任务产出 1 条有效证据、2 个 Wiki 页面，执行中记录 1 个错误或重试。',
+      highlights: [
+        {
+          title: 'AI video generation tools category',
+          summary: 'The directory includes text-to-video, avatar video, editing, Runway, Pika, Synthesia, Sora, Kling AI, and Veo 3.',
+          url: 'https://smart-search.local/data/tasks/task_final_answer/wiki/concepts/ai-video-generation-tools.md',
+        },
+      ],
+      metrics: {
+        itemCount: 1,
+        errorCount: 1,
+        wikiPageCount: 2,
+        satisfactionScore: 0.72,
+        coverageScore: 0.64,
+      },
+      links: [
+        {
+          label: '打开 Wiki 总览',
+          url: 'https://smart-search.local/data/tasks/task_final_answer/wiki/index.md',
+        },
+      ],
     })
   })
 })

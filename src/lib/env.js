@@ -11,6 +11,9 @@ const DEFAULT_RESULT_VALIDATOR_MODEL = 'gpt-5.4-mini'
 const DEFAULT_RESULT_VALIDATOR_REASONING_EFFORT = 'low'
 const DEFAULT_RESULT_VALIDATOR_VERBOSITY = 'low'
 const DEFAULT_WIKI_COMPILE_TIMEOUT_MS = 900000
+const DEFAULT_WORKFLOW_DISCOVERY_CONCURRENCY = 5
+const DEFAULT_WORKFLOW_DETAIL_CONCURRENCY = 4
+const DEFAULT_WORKFLOW_SOURCE_FAILURE_THRESHOLD = 3
 const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high'])
 const VALID_VERBOSITY_LEVELS = new Set(['low', 'medium', 'high'])
 
@@ -78,6 +81,18 @@ export function loadEnv(env = process.env) {
     wikiCompileTimeoutMs: parseTimeoutMs(env.WIKI_COMPILE_TIMEOUT_MS, DEFAULT_WIKI_COMPILE_TIMEOUT_MS),
     wikiCompileMaxItems: parseTimeoutMs(env.WIKI_COMPILE_MAX_ITEMS, DEFAULT_WIKI_COMPILE_MAX_ITEMS),
     wikiSourceMaxChars: parseTimeoutMs(env.WIKI_SOURCE_MAX_CHARS, DEFAULT_WIKI_SOURCE_MAX_CHARS),
+    workflowDiscoveryConcurrency: parseTimeoutMs(
+      env.WORKFLOW_DISCOVERY_CONCURRENCY,
+      DEFAULT_WORKFLOW_DISCOVERY_CONCURRENCY
+    ),
+    workflowDetailConcurrency: parseTimeoutMs(
+      env.WORKFLOW_DETAIL_CONCURRENCY,
+      DEFAULT_WORKFLOW_DETAIL_CONCURRENCY
+    ),
+    workflowSourceFailureThreshold: parseTimeoutMs(
+      env.WORKFLOW_SOURCE_FAILURE_THRESHOLD,
+      DEFAULT_WORKFLOW_SOURCE_FAILURE_THRESHOLD
+    ),
   }
 }
 

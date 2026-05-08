@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { createTaskStore } from '../src/lib/task-store.js'
 import { createWorkflowRunner } from '../src/agents/workflow.js'
 import { createSourceCatalog } from '../src/lib/source-catalog.js'
+import { createTaskEventHub } from '../src/lib/task-events.js'
 
 async function withTempDir(run) {
   const dir = await mkdtemp(join(tmpdir(), 'smart-search-agent-workflow-'))
@@ -229,11 +230,8 @@ test('workflow retries planning once and writes platform summary json and markdo
     const detailRuns = JSON.parse(await readFile(join(taskDir, '36kr', 'detail.json'), 'utf8'))
     const articleMarkdown = await readFile(join(taskDir, '36kr', 'AI Agent 行业进入落地期.md'), 'utf8')
     const manifest = JSON.parse(await readFile(join(taskDir, 'wiki', 'manifest.json'), 'utf8'))
-    const planArtifact = JSON.parse(await readFile(join(taskDir, 'run', 'plan.json'), 'utf8'))
-    const planEvalArtifact = JSON.parse(await readFile(join(taskDir, 'run', 'plan-eval.json'), 'utf8'))
-    const traceArtifact = JSON.parse(await readFile(join(taskDir, 'run', 'trace.json'), 'utf8'))
-    const scoreArtifact = JSON.parse(await readFile(join(taskDir, 'run', 'score.json'), 'utf8'))
-    const reportArtifact = await readFile(join(taskDir, 'run', 'report.md'), 'utf8')
+    const runDirFiles = (await readdir(join(taskDir, 'run'))).sort()
+    const agentLog = JSON.parse(await readFile(join(taskDir, 'run', 'agent-log.json'), 'utf8'))
     const agentDispatchLogs = capturedLogs.filter((entry) => entry.startsWith('agent '))
     const detailLogs = capturedLogs.filter(
       (entry) =>
@@ -334,25 +332,35 @@ test('workflow retries planning once and writes platform summary json and markdo
     expect(manifest.entryPage.publicUrl).toBe(
       'https://smart-search.local/data/tasks/task_demo_workflow/wiki/index.md'
     )
-    expect(planArtifact.focusTopic).toBe('AI Agent')
-    expect(planEvalArtifact).toEqual(
+    expect(runDirFiles).toEqual(['agent-log.json'])
+    expect(agentLog).toEqual(
       expect.objectContaining({
-        isMatch: true,
-        score: 0.91,
+        taskId: taskRecord.taskId,
+        query: 'AI Agent 行业资讯',
+        status: 'completed',
       })
     )
-    expect(traceArtifact.map((entry) => entry.node)).toEqual(
-      expect.arrayContaining(['planner', 'evaluator', 'resultValidator'])
-    )
-    expect(scoreArtifact).toEqual(
+    expect(agentLog.plannerAttempts.at(-1)).toEqual(
       expect.objectContaining({
-        finalStatus: 'completed',
-        retryCount: 1,
-        postCrawlPassRate: 1,
+        focusTopic: 'AI Agent',
+        keywords: ['AI Agent 文章'],
       })
     )
-    expect(reportArtifact).toContain('## 调度时间线')
-    expect(reportArtifact).toContain('## 抓取后校验')
+    expect(agentLog.evaluatorAttempts[0]).toEqual(
+      expect.objectContaining({
+        decision: 'reject',
+        retryReason: '需要技术资讯源',
+        problems: ['source 不匹配'],
+        keywordAdvice: ['补充资讯导向关键词'],
+        sourceAdvice: ['改用 36kr'],
+      })
+    )
+    expect(agentLog.resultValidationAttempts[0]).toEqual(
+      expect.objectContaining({
+        decision: 'accept',
+        satisfactionScore: 0.92,
+      })
+    )
     expect(await exists(join(taskDir, 'commands'))).toBe(false)
     expect(await exists(join(taskDir, 'items'))).toBe(false)
     expect(detailLogs).toEqual([])
@@ -525,6 +533,129 @@ test('workflow continues with warnings when final plan evaluation is usable afte
     expect(nextTaskRecord.nodeHistory.map((entry) => entry.node)).toEqual(
       expect.arrayContaining(['buildDiscoveryCommands', 'runDiscovery', 'runDetail'])
     )
+  })
+})
+
+test('workflow proceeds after first high-confidence revise plan evaluation', async () => {
+  await withTempDir(async (dataDir) => {
+    const plannerCalls = []
+    const evaluatorCalls = []
+    const taskStore = createTaskStore({
+      dataDir,
+      generateTaskId: () => 'task_proceed_after_high_confidence_revise',
+    })
+    const taskRecord = await taskStore.createTask({
+      query: '调研最近 AI Agent 搜索产品的市场动态',
+      requestId: 'req_proceed_after_high_confidence_revise',
+    })
+    const workflowRunner = createWorkflowRunner({
+      taskStore,
+      sourceCatalog: createSourceCatalog(),
+      planner: {
+        async plan({ feedback, attempt }) {
+          plannerCalls.push({ feedback, attempt })
+
+          return {
+            focusTopic: 'AI Agent 搜索产品',
+            keywords: ['AI Agent 搜索产品 市场动态', 'AI agent search product launches'],
+            sourcePlans: [
+              {
+                sourceKey: '36kr.search',
+                keywords: ['AI Agent 搜索产品 市场动态'],
+                discoveryLimit: 1,
+              },
+            ],
+          }
+        },
+      },
+      evaluator: {
+        async evaluate({ attempt }) {
+          evaluatorCalls.push({ attempt })
+
+          return {
+            decision: 'revise',
+            isMatch: false,
+            score: 0.8,
+            problems: ['关键词还可继续细化'],
+            blockingProblems: [],
+            keywordAdvice: ['补充融资、发布、竞争格局短语'],
+            sourceAdvice: [],
+            retryTargets: [
+              {
+                type: 'keyword',
+                aspectId: 'articles',
+                reason: '关键词可优化但不阻断执行',
+                advice: ['AI agent search startup funding'],
+              },
+            ],
+            retryReason: '计划整体可执行，关键词可后续优化',
+          }
+        },
+      },
+      resultValidator: createAcceptingResultValidator(),
+      commandExecutor: {
+        async execute(command) {
+          if (command.phase === 'discovery') {
+            return {
+              stdout: JSON.stringify([
+                {
+                  rank: 1,
+                  title: 'AI Agent 搜索产品市场动态',
+                  date: '2026-05-01',
+                  url: 'https://36kr.com/p/high-confidence-revise',
+                },
+              ]),
+              stderr: '',
+              exitCode: 0,
+            }
+          }
+
+          return {
+            stdout: JSON.stringify([
+              { field: 'title', value: 'AI Agent 搜索产品市场动态' },
+              { field: 'author', value: '时氪分享' },
+              { field: 'date', value: '2026-05-01 10:00' },
+              { field: 'url', value: 'https://36kr.com/p/high-confidence-revise' },
+              { field: 'body', value: 'AI Agent 搜索产品 市场动态 发布 融资 竞争格局 正文内容 '.repeat(5) },
+            ]),
+            stderr: '',
+            exitCode: 0,
+          }
+        },
+      },
+      wikiCompiler: {
+        async compile() {
+          return {
+            pages: [
+              {
+                title: 'Index',
+                pageType: 'index',
+                summary: 'Wiki entry page',
+                relativePath: 'index.md',
+                content: '# Index\n',
+              },
+            ],
+          }
+        },
+      },
+    })
+
+    await workflowRunner.runTask(taskRecord.taskId)
+
+    const nextTaskRecord = await taskStore.getTask(taskRecord.taskId)
+
+    expect(plannerCalls).toHaveLength(1)
+    expect(evaluatorCalls).toHaveLength(1)
+    expect(nextTaskRecord.status).toBe('completed_with_errors')
+    expect(nextTaskRecord.discoveryCommands.length).toBeGreaterThan(0)
+    expect(nextTaskRecord.progress.itemCount).toBe(1)
+    expect(nextTaskRecord.evaluationAttempts).toHaveLength(1)
+    expect(nextTaskRecord.errors).toEqual([
+      expect.objectContaining({
+        code: 'PLAN_EVALUATION_DEGRADED',
+        message: expect.stringContaining('计划整体可执行'),
+      }),
+    ])
   })
 })
 
@@ -1676,23 +1807,20 @@ test('workflow quality-gates detail items and persists accepted plus rejected de
 
     const nextTaskRecord = await taskStore.getTask(taskRecord.taskId)
     const detail = await taskStore.getTaskDetail(taskRecord.taskId)
-    const rejectedItems = JSON.parse(
-      await readFile(join(dataDir, 'tasks', taskRecord.taskId, 'run', 'rejected-items.json'), 'utf8')
-    )
-    const evidencePackage = JSON.parse(
-      await readFile(join(dataDir, 'tasks', taskRecord.taskId, 'run', 'evidence-package.json'), 'utf8')
+    const agentLog = JSON.parse(
+      await readFile(join(dataDir, 'tasks', taskRecord.taskId, 'run', 'agent-log.json'), 'utf8')
     )
 
     expect(nextTaskRecord.itemIndex).toHaveLength(1)
     expect(nextTaskRecord.rejectedItemCount).toBe(1)
-    expect(rejectedItems[0]).toEqual(
+    expect(agentLog.itemDecisions[0]).toEqual(
       expect.objectContaining({
         title: '无正文',
         reasons: expect.arrayContaining(['PRIMARY_CONTENT_MISSING']),
       })
     )
-    expect(evidencePackage.roundStats.acceptedItemCount).toBe(1)
-    expect(evidencePackage.roundStats.rejectedItemCount).toBe(1)
+    expect(agentLog.summary.acceptedItemCount).toBe(1)
+    expect(agentLog.summary.rejectedItemCount).toBe(1)
     expect(validatorCalls).toHaveLength(1)
     expect(validatorCalls[0].itemCount).toBe(1)
     expect(validatorCalls[0].evidencePackage.roundStats.acceptedItemCount).toBe(1)
@@ -1862,7 +1990,7 @@ test('workflow reserves candidate slots for late source plans with detail suppor
   })
 })
 
-test('workflow rejects low-relevance detail items even when primary content exists', async () => {
+test('workflow persists low-relevance detail items with quality flags', async () => {
   await withTempDir(async (dataDir) => {
     const taskStore = createTaskStore({
       dataDir,
@@ -2004,24 +2132,170 @@ test('workflow rejects low-relevance detail items even when primary content exis
 
     const nextTaskRecord = await taskStore.getTask(taskRecord.taskId)
     const taskDir = join(dataDir, 'tasks', taskRecord.taskId)
-    const rejectedItems = JSON.parse(
-      await readFile(join(taskDir, 'run', 'rejected-items.json'), 'utf8')
-    )
+    const agentLog = JSON.parse(await readFile(join(taskDir, 'run', 'agent-log.json'), 'utf8'))
 
     expect(nextTaskRecord.itemIndex).toEqual([
       expect.objectContaining({
         title: 'AI Agent 行业资讯',
         url: 'https://example.com/relevant',
       }),
-    ])
-    expect(rejectedItems).toEqual([
       expect.objectContaining({
         title: '足球赛事复盘',
-        reasons: expect.arrayContaining(['LOW_RELEVANCE']),
+        url: 'https://example.com/football',
+        qualityFlags: expect.arrayContaining(['LOW_RELEVANCE']),
       }),
     ])
+    expect(agentLog.itemDecisions).toEqual([])
     expect(await exists(join(taskDir, 'test', 'AI Agent 行业资讯.md'))).toBe(true)
-    expect(await exists(join(taskDir, 'test', '足球赛事复盘.md'))).toBe(false)
+    expect(await exists(join(taskDir, 'test', '足球赛事复盘.md'))).toBe(true)
+  })
+})
+
+test('workflow batches accepted item markdown persistence after detail hydration', async () => {
+  await withTempDir(async (dataDir) => {
+    const taskStore = createTaskStore({
+      dataDir,
+      generateTaskId: () => 'task_batched_item_persistence',
+    })
+    const originalWriteItems = taskStore.writeItems
+    const writeCalls = []
+
+    taskStore.writeItems = async (taskId, items) => {
+      writeCalls.push({ taskId, items })
+      return originalWriteItems(taskId, items)
+    }
+
+    const taskRecord = await taskStore.createTask({
+      query: 'AI Agent 行业资讯',
+      requestId: 'req_batched_item_persistence',
+    })
+    const workflowRunner = createWorkflowRunner({
+      taskStore,
+      sourceCatalog: {
+        buildDiscoveryCommands() {
+          return [
+            {
+              source: 'test',
+              sourceKey: 'test.search',
+              argv: ['opencli', 'test', 'search'],
+              keyword: 'AI Agent',
+            },
+          ]
+        },
+        parseDiscoveryOutput(commandRun) {
+          return [
+            {
+              candidateId: 'cand_batch_1',
+              source: 'test',
+              sourceKey: commandRun.sourceKey,
+              contentType: 'article',
+              title: 'AI Agent 行业资讯 1',
+              url: 'https://example.com/batch-1',
+              discoveryCommandId: commandRun.commandId,
+              raw: {},
+            },
+            {
+              candidateId: 'cand_batch_2',
+              source: 'test',
+              sourceKey: commandRun.sourceKey,
+              contentType: 'article',
+              title: 'AI Agent 行业资讯 2',
+              url: 'https://example.com/batch-2',
+              discoveryCommandId: commandRun.commandId,
+              raw: {},
+            },
+          ]
+        },
+        buildDetailCommands(candidates) {
+          return candidates.map((candidate) => ({
+            source: 'test',
+            sourceKey: 'test.detail',
+            argv: ['opencli', 'test', 'detail', candidate.candidateId],
+            candidateId: candidate.candidateId,
+            targetRef: candidate.url,
+            contentType: 'article',
+          }))
+        },
+        normalizeItems({ taskId, candidates, detailRuns, createItemId }) {
+          return candidates.map((candidate) => ({
+            itemId: createItemId(),
+            taskId,
+            source: 'test',
+            sourceKey: candidate.sourceKey,
+            contentType: 'article',
+            title: candidate.title,
+            url: candidate.url,
+            articleContent: `${candidate.title} 正文包含 AI Agent 行业资讯和产品发布。`,
+            transcript: null,
+            detailStatus: 'succeeded',
+            discoveryCommandId: candidate.discoveryCommandId,
+            detailCommandIds: detailRuns.map((detailRun) => detailRun.commandId),
+            rawRefs: { candidate: candidate.raw },
+          }))
+        },
+      },
+      planner: {
+        async plan() {
+          return {
+            focusTopic: 'AI Agent',
+            keywords: ['AI Agent 行业资讯'],
+            sourcePlans: [
+              {
+                sourceKey: 'test.search',
+                keywords: ['AI Agent 行业资讯'],
+                discoveryLimit: 2,
+              },
+            ],
+          }
+        },
+      },
+      evaluator: {
+        async evaluate() {
+          return {
+            isMatch: true,
+            score: 0.9,
+            problems: [],
+            keywordAdvice: [],
+            sourceAdvice: [],
+            retryReason: '',
+          }
+        },
+      },
+      resultValidator: createAcceptingResultValidator(),
+      commandExecutor: {
+        async execute(command) {
+          if (command.phase === 'discovery') {
+            return { stdout: '[]', stderr: '', exitCode: 0 }
+          }
+
+          return { stdout: '{}', stderr: '', exitCode: 0 }
+        },
+      },
+      wikiCompiler: {
+        async compile() {
+          return {
+            pages: [
+              {
+                title: 'Index',
+                pageType: 'index',
+                summary: 'Index',
+                relativePath: 'index.md',
+                content: '# Index\n',
+              },
+            ],
+          }
+        },
+      },
+    })
+
+    await workflowRunner.runTask(taskRecord.taskId)
+
+    expect(writeCalls).toHaveLength(1)
+    expect(writeCalls[0].taskId).toBe(taskRecord.taskId)
+    expect(writeCalls[0].items.map((item) => item.title)).toEqual([
+      'AI Agent 行业资讯 1',
+      'AI Agent 行业资讯 2',
+    ])
   })
 })
 
@@ -3402,12 +3676,7 @@ test('workflow removes stale rejected decisions when the same url is accepted on
 
     const nextTaskRecord = await taskStore.getTask(taskRecord.taskId)
     const taskDir = join(dataDir, 'tasks', taskRecord.taskId)
-    const rejectedItems = JSON.parse(
-      await readFile(join(taskDir, 'run', 'rejected-items.json'), 'utf8')
-    )
-    const evidencePackage = JSON.parse(
-      await readFile(join(taskDir, 'run', 'evidence-package.json'), 'utf8')
-    )
+    const agentLog = JSON.parse(await readFile(join(taskDir, 'run', 'agent-log.json'), 'utf8'))
 
     expect(nextTaskRecord.itemIndex).toEqual([
       expect.objectContaining({
@@ -3415,8 +3684,8 @@ test('workflow removes stale rejected decisions when the same url is accepted on
         url: 'https://example.com/shared',
       }),
     ])
-    expect(rejectedItems.some((item) => item.url === 'https://example.com/shared')).toBe(false)
-    expect(evidencePackage.roundStats.rejectedItemCount).toBe(0)
+    expect(agentLog.itemDecisions.some((item) => item.url === 'https://example.com/shared')).toBe(false)
+    expect(agentLog.summary.rejectedItemCount).toBe(0)
     expect(validatorCalls).toEqual([
       { attempt: 1, itemCount: 0, acceptedItemCount: 0, rejectedItemCount: 1 },
       { attempt: 2, itemCount: 1, acceptedItemCount: 1, rejectedItemCount: 0 },
@@ -3480,5 +3749,492 @@ test('workflow fails the task when planner times out', async () => {
         status: 'timed_out',
       }),
     ])
+  })
+})
+
+test('workflow deduplicates equivalent discovery commands before execution', async () => {
+  await withTempDir(async (dataDir) => {
+    const executedCommands = []
+    const taskStore = createTaskStore({
+      dataDir,
+      publicBaseUrl: 'https://smart-search.local',
+      generateTaskId: () => 'task_duplicate_discovery_commands',
+    })
+    const taskRecord = await taskStore.createTask({
+      query: 'AI Agent 行业资讯',
+      requestId: 'req_duplicate_discovery_commands',
+    })
+    const workflowRunner = createWorkflowRunner({
+      taskStore,
+      sourceCatalog: {
+        buildDiscoveryCommands() {
+          return [
+            {
+              source: 'demo',
+              sourceKey: 'demo.search',
+              argv: ['demo-search', 'AI Agent'],
+              keyword: 'AI Agent',
+            },
+            {
+              source: 'demo',
+              sourceKey: 'demo.search',
+              argv: ['demo-search', 'AI Agent'],
+              keyword: 'AI Agent',
+            },
+          ]
+        },
+        parseDiscoveryOutput() {
+          return [
+            {
+              candidateId: 'candidate_duplicate_command',
+              source: 'demo',
+              sourceKey: 'demo.search',
+              title: 'AI Agent 行业资讯',
+              url: 'https://example.com/agent-news',
+            },
+          ]
+        },
+        buildDetailCommands(candidates) {
+          return candidates.map((candidate) => ({
+            source: 'demo',
+            sourceKey: 'demo.article',
+            argv: ['demo-read', candidate.url],
+            candidateId: candidate.candidateId,
+            targetRef: candidate.url,
+          }))
+        },
+        normalizeItems({ taskId, candidates, detailRuns, createItemId }) {
+          return candidates.map((candidate) => ({
+            itemId: createItemId(),
+            taskId,
+            source: 'demo',
+            sourceKey: 'demo.article',
+            title: candidate.title,
+            url: candidate.url,
+            contentType: 'article',
+            detailStatus: 'fetched',
+            articleContent: 'AI Agent 行业资讯正文，覆盖产品、市场、动态与趋势。',
+            discoveryCommandId: 'cmd_discovery_demo',
+            detailCommandIds: detailRuns.map((run) => run.commandId),
+          }))
+        },
+      },
+      planner: {
+        async plan() {
+          return {
+            focusTopic: 'AI Agent',
+            keywords: ['AI Agent 行业资讯'],
+            sourcePlans: [
+              {
+                sourceKey: 'demo.search',
+                keywords: ['AI Agent'],
+                discoveryLimit: 2,
+              },
+            ],
+          }
+        },
+      },
+      evaluator: {
+        async evaluate() {
+          return {
+            isMatch: true,
+            score: 0.9,
+            problems: [],
+            keywordAdvice: [],
+            sourceAdvice: [],
+            retryReason: '',
+            decision: 'accept',
+          }
+        },
+      },
+      resultValidator: createAcceptingResultValidator(),
+      commandExecutor: {
+        async execute(command) {
+          executedCommands.push(command)
+
+          return {
+            stdout:
+              command.phase === 'discovery'
+                ? '[{"title":"AI Agent 行业资讯"}]'
+                : '{"title":"AI Agent 行业资讯"}',
+            stderr: '',
+            exitCode: 0,
+            durationMs: 1,
+          }
+        },
+      },
+      wikiCompiler: {
+        async compile() {
+          return {
+            pages: [
+              {
+                title: 'Index',
+                pageType: 'index',
+                summary: '入口页',
+                relativePath: 'index.md',
+                content: '# Index\n',
+              },
+            ],
+          }
+        },
+      },
+    })
+
+    await workflowRunner.runTask(taskRecord.taskId)
+
+    expect(executedCommands.filter((command) => command.phase === 'discovery')).toHaveLength(1)
+  })
+})
+
+test('workflow skips remaining discovery commands after repeated source failures', async () => {
+  await withTempDir(async (dataDir) => {
+    const executedCommands = []
+    const taskStore = createTaskStore({
+      dataDir,
+      generateTaskId: () => 'task_discovery_source_failure_threshold',
+    })
+    const taskRecord = await taskStore.createTask({
+      query: 'AI Agent 行业资讯',
+      requestId: 'req_discovery_source_failure_threshold',
+    })
+    const workflowRunner = createWorkflowRunner({
+      taskStore,
+      discoveryConcurrency: 1,
+      sourceFailureThreshold: 2,
+      sourceCatalog: {
+        buildDiscoveryCommands() {
+          return Array.from({ length: 4 }, (_, index) => ({
+            source: 'slow-source',
+            sourceKey: 'slow-source.search',
+            argv: ['opencli', 'slow-source', 'search', String(index + 1)],
+            keyword: `AI Agent ${index + 1}`,
+          }))
+        },
+        parseDiscoveryOutput() {
+          return []
+        },
+        buildDetailCommands() {
+          return []
+        },
+        normalizeItems() {
+          return []
+        },
+      },
+      planner: {
+        async plan() {
+          return {
+            focusTopic: 'AI Agent',
+            keywords: ['AI Agent 行业资讯'],
+            sourcePlans: [
+              {
+                sourceKey: 'slow-source.search',
+                keywords: ['AI Agent 行业资讯'],
+                discoveryLimit: 4,
+              },
+            ],
+          }
+        },
+      },
+      evaluator: {
+        async evaluate() {
+          return {
+            decision: 'accept',
+            isMatch: true,
+            score: 0.9,
+            problems: [],
+            keywordAdvice: [],
+            sourceAdvice: [],
+            retryReason: '',
+          }
+        },
+      },
+      resultValidator: createAcceptingResultValidator(),
+      commandExecutor: {
+        async execute(command) {
+          executedCommands.push(command)
+
+          return {
+            stdout: '',
+            stderr: 'upstream unavailable',
+            exitCode: 1,
+            durationMs: 5,
+          }
+        },
+      },
+      wikiCompiler: {
+        async compile() {
+          throw new Error('wikiCompiler should not run without items')
+        },
+      },
+    })
+
+    await workflowRunner.runTask(taskRecord.taskId)
+
+    const nextTaskRecord = await taskStore.getTask(taskRecord.taskId)
+
+    expect(executedCommands).toHaveLength(2)
+    expect(nextTaskRecord.discoveryCommands.map((command) => command.status)).toEqual([
+      'failed',
+      'failed',
+      'skipped',
+      'skipped',
+    ])
+    expect(nextTaskRecord.errors.filter((error) => error.code === 'DISCOVERY_COMMAND_FAILED')).toHaveLength(2)
+  })
+})
+
+test('workflow skips remaining detail commands after repeated source failures', async () => {
+  await withTempDir(async (dataDir) => {
+    let executedDetailCount = 0
+    const taskStore = createTaskStore({
+      dataDir,
+      generateTaskId: () => 'task_detail_source_failure_threshold',
+    })
+    const taskRecord = await taskStore.createTask({
+      query: 'AI Agent 行业资讯',
+      requestId: 'req_detail_source_failure_threshold',
+    })
+    const workflowRunner = createWorkflowRunner({
+      taskStore,
+      detailConcurrency: 1,
+      sourceFailureThreshold: 2,
+      sourceCatalog: {
+        buildDiscoveryCommands() {
+          return [
+            {
+              source: 'demo',
+              sourceKey: 'demo.search',
+              argv: ['opencli', 'demo', 'search'],
+              keyword: 'AI Agent',
+            },
+          ]
+        },
+        parseDiscoveryOutput(commandRun) {
+          return Array.from({ length: 4 }, (_, index) => ({
+            candidateId: `cand_detail_fail_${index + 1}`,
+            source: 'demo',
+            sourceKey: commandRun.sourceKey,
+            contentType: 'article',
+            title: `AI Agent 行业资讯 ${index + 1}`,
+            url: `https://example.com/detail-fail-${index + 1}`,
+            discoveryCommandId: commandRun.commandId,
+            raw: {},
+          }))
+        },
+        buildDetailCommands(candidates) {
+          return candidates.map((candidate) => ({
+            source: 'demo',
+            sourceKey: 'demo.detail',
+            argv: ['opencli', 'demo', 'detail', candidate.candidateId],
+            candidateId: candidate.candidateId,
+            targetRef: candidate.url,
+          }))
+        },
+        normalizeItems() {
+          return []
+        },
+      },
+      planner: {
+        async plan() {
+          return {
+            focusTopic: 'AI Agent',
+            keywords: ['AI Agent 行业资讯'],
+            sourcePlans: [
+              {
+                sourceKey: 'demo.search',
+                keywords: ['AI Agent 行业资讯'],
+                discoveryLimit: 4,
+              },
+            ],
+          }
+        },
+      },
+      evaluator: {
+        async evaluate() {
+          return {
+            decision: 'accept',
+            isMatch: true,
+            score: 0.9,
+            problems: [],
+            keywordAdvice: [],
+            sourceAdvice: [],
+            retryReason: '',
+          }
+        },
+      },
+      resultValidator: createAcceptingResultValidator(),
+      commandExecutor: {
+        async execute(command) {
+          if (command.phase === 'discovery') {
+            return { stdout: '[{}]', stderr: '', exitCode: 0, durationMs: 1 }
+          }
+
+          executedDetailCount += 1
+          return {
+            stdout: '',
+            stderr: 'detail source unavailable',
+            exitCode: 1,
+            durationMs: 5,
+          }
+        },
+      },
+      wikiCompiler: {
+        async compile() {
+          throw new Error('wikiCompiler should not run without items')
+        },
+      },
+    })
+
+    await workflowRunner.runTask(taskRecord.taskId)
+
+    const nextTaskRecord = await taskStore.getTask(taskRecord.taskId)
+
+    expect(executedDetailCount).toBe(2)
+    expect(nextTaskRecord.detailCommands.map((command) => command.status)).toEqual([
+      'failed',
+      'failed',
+      'skipped',
+      'skipped',
+    ])
+    expect(nextTaskRecord.errors.filter((error) => error.code === 'DETAIL_COMMAND_FAILED')).toHaveLength(2)
+  })
+})
+
+test('workflow records thrown command execution as a failed command run', async () => {
+  await withTempDir(async (dataDir) => {
+    const taskStore = createTaskStore({
+      dataDir,
+      generateTaskId: () => 'task_thrown_command_execution',
+    })
+    const taskEvents = createTaskEventHub({
+      dataDir,
+      now: () => '2026-05-05T10:00:00.000Z',
+      generateEventId: () => `evt_${crypto.randomUUID().slice(0, 8)}`,
+    })
+    const taskRecord = await taskStore.createTask({
+      query: 'AI Agent 行业资讯',
+      requestId: 'req_thrown_command_execution',
+    })
+    const workflowRunner = createWorkflowRunner({
+      taskStore,
+      taskEvents,
+      sourceCatalog: {
+        buildDiscoveryCommands() {
+          return [
+            {
+              source: 'demo',
+              sourceKey: 'demo.search',
+              argv: ['demo-search', 'AI Agent'],
+              keyword: 'AI Agent',
+            },
+          ]
+        },
+        parseDiscoveryOutput() {
+          throw new Error('failed commands should not be parsed')
+        },
+        buildDetailCommands() {
+          return []
+        },
+        normalizeItems() {
+          return []
+        },
+      },
+      planner: {
+        async plan() {
+          return {
+            focusTopic: 'AI Agent',
+            keywords: ['AI Agent 行业资讯'],
+            sourcePlans: [
+              {
+                sourceKey: 'demo.search',
+                keywords: ['AI Agent'],
+                discoveryLimit: 1,
+              },
+            ],
+          }
+        },
+      },
+      evaluator: {
+        async evaluate() {
+          return {
+            decision: 'accept',
+            isMatch: true,
+            score: 0.9,
+            problems: [],
+            keywordAdvice: [],
+            sourceAdvice: [],
+            retryReason: '',
+          }
+        },
+      },
+      commandExecutor: {
+        async execute() {
+          throw new Error('opencli unavailable')
+        },
+      },
+      wikiCompiler: {
+        async compile() {
+          throw new Error('wikiCompiler should not be called')
+        },
+      },
+    })
+
+    await workflowRunner.runTask(taskRecord.taskId)
+
+    const nextTaskRecord = await taskStore.getTask(taskRecord.taskId)
+    const events = await taskEvents.listEvents(taskRecord.taskId)
+    const taskDir = join(dataDir, 'tasks', taskRecord.taskId)
+    const agentLog = JSON.parse(await readFile(join(taskDir, 'run', 'agent-log.json'), 'utf8'))
+    const runDirFiles = (await readdir(join(taskDir, 'run'))).sort()
+
+    expect(nextTaskRecord.status).toBe('failed')
+    expect(runDirFiles).toEqual(['agent-log.json'])
+    expect(agentLog.commandFailures).toEqual([
+      expect.objectContaining({
+        commandId: expect.any(String),
+        sourceKey: 'demo.search',
+        phase: 'discovery',
+        exitCode: 1,
+        stderr: expect.stringContaining('opencli unavailable'),
+        opencliError: expect.objectContaining({
+          message: expect.stringContaining('opencli unavailable'),
+        }),
+      }),
+    ])
+    expect(nextTaskRecord.discoveryCommands).toEqual([
+      expect.objectContaining({
+        sourceKey: 'demo.search',
+        status: 'failed',
+        exitCode: 1,
+        stdout: '',
+        stderr: expect.stringContaining('opencli unavailable'),
+      }),
+    ])
+    expect(nextTaskRecord.errors).toContainEqual(
+      expect.objectContaining({
+        code: 'DISCOVERY_COMMAND_FAILED',
+        sourceKey: 'demo.search',
+        message: expect.stringContaining('opencli unavailable'),
+      })
+    )
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.call.failed',
+        payload: expect.objectContaining({
+          status: 'failed',
+          errorSummary: expect.stringContaining('opencli unavailable'),
+        }),
+      })
+    )
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'command.completed',
+        payload: expect.objectContaining({
+          sourceKey: 'demo.search',
+          status: 'failed',
+          stderrPreview: expect.stringContaining('opencli unavailable'),
+        }),
+      })
+    )
   })
 })

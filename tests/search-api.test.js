@@ -10,7 +10,7 @@ function createTestConfig() {
   }
 }
 
-test('GET / serves the agent demo page', async () => {
+test('GET / serves the product workspace page', async () => {
   const searchService = {
     async createTask() {
       throw new Error('not used')
@@ -27,25 +27,48 @@ test('GET / serves the agent demo page', async () => {
   const body = await response.text()
   const scriptResponse = await app.request('http://localhost/assets/app.js')
   const scriptBody = await scriptResponse.text()
+  const styleResponse = await app.request('http://localhost/assets/app.css')
+  const styleBody = await styleResponse.text()
 
   expect(response.status).toBe(200)
   expect(response.headers.get('content-type')).toContain('text/html')
   expect(body).toContain('Smart Search Agent')
-  expect(body).toContain('agent-demo-root')
+  expect(body).toContain('smart-search-root')
+  expect(body).not.toContain(['agent', 'demo', 'root'].join('-'))
   expect(body).toContain('task-sidebar')
   expect(body).toContain('chat-workspace')
   expect(body).toContain('artifactPanel')
+  expect(body).toContain('id="artifactPanel" class="artifact-panel" aria-label="Crawl data" hidden')
   expect(body).toContain('workspace-header')
   expect(body).toContain('<h1>搜索智能体</h1>')
-  expect(body).toContain('可追溯对话')
+  expect(body).toContain('调研工作台')
+  expect(body).toContain('把问题转成搜索计划、资料抓取和最终回答，过程清晰，结果可用。')
+  expect(body).not.toContain('\u53ef\u8ffd\u6eaf\u5bf9\u8bdd')
+  expect(body).not.toContain('\u6bcf\u4e00\u6b65\u90fd\u770b\u5f97\u89c1')
+  expect(body).toContain('爬取数据')
   expect(body).toContain('打开最近任务')
   expect(body).toContain('recentTasksPanel')
   expect(body).toContain('searchForm')
   expect(body).not.toContain('演示')
   expect(scriptBody).toContain('打开最近任务')
-  expect(scriptBody).toContain('平台抓取数据')
+  expect(scriptBody).toContain('爬取数据')
+  expect(scriptBody).toContain('task.data_ready')
+  expect(scriptBody).toContain('资料可用')
+  expect(scriptBody).toContain('已跳过')
+  expect(scriptBody).toContain('collectPersistedTaskArticles')
+  expect(scriptBody).not.toContain('applyCrawlDataEvent')
+  expect(scriptBody).toContain('renderArtifactList')
+  expect(scriptBody).toContain('artifactPanel.hidden = !open')
+  expect(scriptBody).toContain('article-results')
   expect(scriptBody).toContain('artifact-list')
+  expect(scriptBody).toContain('agent-narration-sticky-head')
+  expect(scriptBody).toContain('narration-step-commands')
+  expect(scriptBody).not.toContain(['命令', '执行', '清单'].join(''))
   expect(scriptBody).not.toContain('演示')
+  expect(styleBody).toContain('grid-template-columns: 260px minmax(460px, 1fr);')
+  expect(styleBody).toContain('grid-template-columns: 260px minmax(460px, 1fr) minmax(340px, 400px);')
+  expect(styleBody).toContain('.agent-narration-sticky-head')
+  expect(styleBody).toContain('position: sticky;')
 })
 
 test('GET /health and /api/ping are not exposed', async () => {
@@ -322,7 +345,7 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
   })
 })
 
-test('GET /api/search/tasks returns recent demo tasks', async () => {
+test('GET /api/search/tasks returns recent workspace tasks', async () => {
   const searchService = {
     async createTask() {
       throw new Error('not used')
@@ -495,7 +518,7 @@ test('GET /api/search/:taskId/final-answer returns a final answer summary', asyn
       return {
         taskId,
         status: 'completed',
-        summary: '已完成调研并生成可追溯报告：AI 视频生成工具。',
+        summary: '已完成调研并生成最终回答：AI 视频生成工具。',
         highlights: [
           {
             title: 'Runway',
@@ -531,7 +554,7 @@ test('GET /api/search/:taskId/final-answer returns a final answer summary', asyn
   expect(body).toEqual({
     taskId: 'task_demo_001',
     status: 'completed',
-    summary: '已完成调研并生成可追溯报告：AI 视频生成工具。',
+    summary: '已完成调研并生成最终回答：AI 视频生成工具。',
     highlights: [
       {
         title: 'Runway',

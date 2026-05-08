@@ -31,6 +31,30 @@ test('loadEnv exposes wiki subset controls with defaults and overrides', () => {
   expect(overriddenEnv.wikiSourceMaxChars).toBe(24000)
 })
 
+test('loadEnv exposes workflow throughput controls with safe defaults and overrides', () => {
+  const defaultEnv = loadEnv({})
+  const overriddenEnv = loadEnv({
+    WORKFLOW_DISCOVERY_CONCURRENCY: '7',
+    WORKFLOW_DETAIL_CONCURRENCY: '6',
+    WORKFLOW_SOURCE_FAILURE_THRESHOLD: '4',
+  })
+  const invalidEnv = loadEnv({
+    WORKFLOW_DISCOVERY_CONCURRENCY: '0',
+    WORKFLOW_DETAIL_CONCURRENCY: '-1',
+    WORKFLOW_SOURCE_FAILURE_THRESHOLD: 'not-a-number',
+  })
+
+  expect(defaultEnv.workflowDiscoveryConcurrency).toBe(5)
+  expect(defaultEnv.workflowDetailConcurrency).toBe(4)
+  expect(defaultEnv.workflowSourceFailureThreshold).toBe(3)
+  expect(overriddenEnv.workflowDiscoveryConcurrency).toBe(7)
+  expect(overriddenEnv.workflowDetailConcurrency).toBe(6)
+  expect(overriddenEnv.workflowSourceFailureThreshold).toBe(4)
+  expect(invalidEnv.workflowDiscoveryConcurrency).toBe(5)
+  expect(invalidEnv.workflowDetailConcurrency).toBe(4)
+  expect(invalidEnv.workflowSourceFailureThreshold).toBe(3)
+})
+
 test('loadEnv keeps workflow debug logs disabled unless explicitly enabled', () => {
   expect(loadEnv({}).workflowDebugLogs).toBe(false)
   expect(loadEnv({ WORKFLOW_DEBUG_LOGS: 'false' }).workflowDebugLogs).toBe(false)

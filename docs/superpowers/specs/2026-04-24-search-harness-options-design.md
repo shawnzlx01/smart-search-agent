@@ -297,7 +297,7 @@ Deep Agents 则是更高一层的 `agent harness`。按照 LangChain 官方术�
 - Deep Agents 顶层 agent 接收用户任务
 - 顶层 agent 决定是直接运行搜索、先澄清问题，还是调用专门 subagent
 - 当前 LangGraph 工作流被封装成搜索/检索 subagent 或 tool
-- 顶层 agent 汇总结果，并选择是否进一步生成最终报告或响应
+- 顶层 agent 汇总结果，并选择是否进一步生成最终回答或响应
 
 ### 需要新增的能力
 

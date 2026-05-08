@@ -1,25 +1,41 @@
 import {
-  collectArtifactGroups,
+  collectPersistedTaskArticles,
   getArtifactSourceUrl,
-  getArtifactTitle,
+  groupArticleEntries,
+  mergeArticleEntries,
+  normalizeArtifactFetchUrl,
   parseArtifactMarkdown,
 } from './artifacts.js'
+import {
+  applyNarrationEvent,
+  createExecutionNarrationState,
+} from './execution-narration.js'
+import {
+  rememberCommandOutputScroll,
+  rememberCommandPanelOpen,
+  rememberNarrationDockCollapsed,
+  resolveNarrationDockState,
+  resolveCommandPanelState,
+} from './command-output-scroll.js'
 
 const messagesEl = document.querySelector('#messages')
+const appRoot = document.querySelector('#smart-search-root')
 const searchForm = document.querySelector('#searchForm')
 const historyForm = document.querySelector('#historyForm')
 const queryInput = document.querySelector('#queryInput')
 const taskIdInput = document.querySelector('#taskIdInput')
+const executionNarrationDock = document.querySelector('#executionNarrationDock')
 const connectionStatus = document.querySelector('#connectionStatus')
 const runtimeLabel = document.querySelector('#runtimeLabel')
 const recentTasksButton = document.querySelector('#recentTasksButton')
 const recentTasksPanel = document.querySelector('#recentTasksPanel')
 const currentTaskLabel = document.querySelector('#currentTaskLabel')
 const examplePrompts = document.querySelectorAll('.example-prompt')
+const artifactPanel = document.querySelector('#artifactPanel')
 const artifactPanelTitle = document.querySelector('#artifactPanelTitle')
 const artifactBackButton = document.querySelector('#artifactBackButton')
 const artifactContent = document.querySelector('#artifactContent')
-const artifactPanelLabel = '平台抓取数据'
+const artifactPanelLabel = '文章详情'
 
 artifactContent.dataset.panelLabel = artifactPanelLabel
 
@@ -47,8 +63,14 @@ const state = {
   toolMessages: new Map(),
   stepMessages: new Map(),
   commandMessages: new Map(),
+  narrationCommandPanels: new Map(),
+  narrationDock: { collapsed: false },
+  executionNarration: createExecutionNarrationState(),
+  executionNarrationEntry: null,
+  articleResultsEntry: null,
   artifactView: 'list',
-  artifactGroups: [],
+  articleEntries: [],
+  articleGroups: [],
   selectedArtifact: null,
   artifactDetailCache: new Map(),
   artifactLoadingUrl: null,
@@ -79,6 +101,11 @@ function createElement(tag, className, text) {
 
 function clearMessages() {
   messagesEl.innerHTML = ''
+}
+
+function setDetailPanelOpen(open) {
+  artifactPanel.hidden = !open
+  appRoot.classList.toggle('detail-open', open)
 }
 
 function scrollToBottom() {
@@ -334,23 +361,274 @@ function completeToolCall(payload) {
   scrollToBottom()
 }
 
+function isSystemCommandToolEvent(event, payload) {
+  return event.type.startsWith('tool.') && Boolean(payload.commandId)
+}
+
+function createNarrationProgress(progress) {
+  if (!progress || progress.total <= 0) {
+    return null
+  }
+
+  const wrap = createElement('div', 'narration-progress')
+  const meta = createElement('div', 'narration-progress-meta')
+  const bar = createElement('div', 'narration-progress-bar')
+  const fill = createElement('span', 'narration-progress-fill')
+
+  fill.style.width = `${progress.percent}%`
+  meta.append(
+    createElement('span', '', progress.label),
+    createElement('span', '', `${progress.percent}%`)
+  )
+  bar.append(fill)
+  wrap.append(meta, bar)
+
+  return wrap
+}
+
+function createNarrationStep(step, { latestRunningCommandPanelKey = '' } = {}) {
+  const row = createElement('li', `narration-step ${step.status || ''}`)
+  const dot = createElement('span', 'narration-step-dot')
+  const body = createElement('div', 'narration-step-body')
+  const commands = Array.isArray(step.commands) ? step.commands : []
+
+  body.append(createElement('span', 'narration-step-label', step.label || '执行步骤'))
+
+  if (step.detail) {
+    body.append(createElement('span', 'narration-step-detail', step.detail))
+  }
+
+  if (commands.length > 0) {
+    const commandWrap = createElement('div', 'narration-step-commands')
+
+    for (const command of commands) {
+      const commandPanelKey = getNarrationCommandPanelKey(command)
+
+      commandWrap.append(createNarrationCommandCard({
+        ...command,
+        isLatestRunning: commandPanelKey === latestRunningCommandPanelKey,
+      }))
+    }
+
+    body.append(commandWrap)
+  }
+
+  row.append(dot, body)
+  return row
+}
+
+function createNarrationCommandCard(command) {
+  const panelKey = getNarrationCommandPanelKey(command)
+  const panelState = resolveCommandPanelState(command, {
+    isLatest: command.isLatestRunning === true,
+    previous: state.narrationCommandPanels.get(panelKey),
+  })
+  const details = createElement('details', `narration-command-card ${command.status || ''}`)
+  const summary = createElement('summary', 'narration-command-summary')
+  const title = createElement('span', 'narration-command-title', command.label || '命令执行')
+  const metaParts = [
+    command.source,
+    command.duration,
+    Number.isInteger(command.exitCode) ? `退出码 ${command.exitCode}` : null,
+  ].filter(Boolean)
+  const meta = createElement('span', 'narration-command-meta', metaParts.join(' · '))
+  const badge = createElement('span', `mini-badge ${command.status || 'running'}`, command.statusLabel || getStatusLabel(command.status))
+  const body = createElement('div', 'narration-command-body')
+  const pre = createElement(
+    'pre',
+    'narration-command-result',
+    [command.argvText, command.resultText].filter(Boolean).join('\n\n') || '等待命令输出...'
+  )
+
+  state.narrationCommandPanels.set(panelKey, panelState)
+  details.open = panelState.open
+  details.addEventListener('toggle', () => {
+    state.narrationCommandPanels.set(
+      panelKey,
+      rememberCommandPanelOpen(state.narrationCommandPanels.get(panelKey), details.open)
+    )
+  })
+  pre.addEventListener('scroll', () => {
+    state.narrationCommandPanels.set(
+      panelKey,
+      rememberCommandOutputScroll(state.narrationCommandPanels.get(panelKey), pre)
+    )
+  })
+
+  summary.append(title, meta, badge)
+  body.append(pre)
+
+  if (command.commandId) {
+    const loadButton = createElement('button', 'text-button', '加载完整 stdout/stderr')
+
+    loadButton.type = 'button'
+    loadButton.addEventListener('click', () =>
+      loadFullCommand(command.commandId, {
+        outputPre: pre,
+        loadButton,
+        loaded: false,
+        panelKey,
+      })
+    )
+    body.append(loadButton)
+  }
+
+  details.append(summary, body)
+
+  if (details.open && panelState.followOutput) {
+    scrollCommandOutputToBottom(pre)
+  }
+
+  return details
+}
+
+function getNarrationCommandPanelKey(command) {
+  return command.commandId || `${command.phase || 'execution'}:${command.source || 'unknown'}:${command.label || ''}`
+}
+
+function getLatestRunningCommandPanelKeyFromSteps(steps) {
+  for (let stepIndex = steps.length - 1; stepIndex >= 0; stepIndex -= 1) {
+    const commands = Array.isArray(steps[stepIndex]?.commands) ? steps[stepIndex].commands : []
+
+    for (let commandIndex = commands.length - 1; commandIndex >= 0; commandIndex -= 1) {
+      if (commands[commandIndex]?.status === 'running') {
+        return getNarrationCommandPanelKey(commands[commandIndex])
+      }
+    }
+  }
+
+  return ''
+}
+
+function scrollCommandOutputToBottom(outputPre) {
+  const scroll = () => {
+    outputPre.scrollTop = outputPre.scrollHeight
+  }
+
+  if (typeof window.requestAnimationFrame === 'function') {
+    window.requestAnimationFrame(scroll)
+    return
+  }
+
+  scroll()
+}
+
+function renderExecutionNarration(view) {
+  const dockState = resolveNarrationDockState(state.narrationDock)
+  const content = createElement(
+    'div',
+    `agent-narration ${view.status || ''}${dockState.collapsed ? ' collapsed' : ''}`
+  )
+  const stickyHead = createElement('div', 'agent-narration-sticky-head')
+  const head = createElement('div', 'agent-narration-head')
+  const status = createElement('span', `mini-badge ${view.status || 'running'}`, getStatusLabel(view.status || 'running'))
+  const actions = createElement('div', 'narration-head-actions')
+  const collapseButton = createElement(
+    'button',
+    'narration-collapse-button',
+    dockState.collapsed ? '展开' : '收缩'
+  )
+
+  state.narrationDock = dockState
+  collapseButton.type = 'button'
+  collapseButton.setAttribute('aria-expanded', String(!dockState.collapsed))
+  collapseButton.setAttribute('aria-label', dockState.collapsed ? '展开 Agent 执行播报' : '收缩 Agent 执行播报')
+  collapseButton.addEventListener('click', () => {
+    state.narrationDock = rememberNarrationDockCollapsed(state.narrationDock, !dockState.collapsed)
+    renderExecutionNarration(view)
+  })
+
+  actions.append(status, collapseButton)
+  head.append(createElement('p', 'message-kicker', 'Agent 执行播报'), actions)
+  stickyHead.append(head, createElement('h2', 'narration-title', view.title || 'Agent 正在执行任务'))
+  content.append(stickyHead)
+
+  if (view.message) {
+    content.append(createElement('p', 'narration-message', view.message))
+  }
+
+  if (view.currentAction) {
+    content.append(createElement('p', 'narration-current', view.currentAction))
+  }
+
+  const progress = createNarrationProgress(view.progress)
+
+  if (progress) {
+    content.append(progress)
+  }
+
+  const visibleSteps = Array.isArray(view.steps) ? view.steps.slice(-8) : []
+
+  if (visibleSteps.length > 0) {
+    const list = createElement('ol', 'narration-timeline')
+    const latestRunningCommandPanelKey = getLatestRunningCommandPanelKeyFromSteps(visibleSteps)
+
+    for (const step of visibleSteps) {
+      list.append(createNarrationStep(step, { latestRunningCommandPanelKey }))
+    }
+
+    content.append(list)
+  }
+
+  executionNarrationDock.hidden = false
+  executionNarrationDock.innerHTML = ''
+  executionNarrationDock.append(content)
+  executionNarrationDock.scrollTop = executionNarrationDock.scrollHeight
+  appRoot.classList.add('narration-open')
+  state.executionNarrationEntry = { container: executionNarrationDock }
+}
+
+function applyExecutionNarration(event) {
+  const narratableTypes = new Set([
+    'task.started',
+    'node.started',
+    'node.completed',
+    'command.started',
+    'command.completed',
+    'tool.output.delta',
+    'item.accepted',
+    'task.data_ready',
+    'wiki.completed',
+    'task.completed',
+    'task.failed',
+  ])
+
+  if (!narratableTypes.has(event.type)) {
+    return false
+  }
+
+  renderExecutionNarration(applyNarrationEvent(state.executionNarration, event))
+  return true
+}
+
 function applyTranscriptEvent(event) {
   const payload = event.payload || {}
+  const preserveLegacy = payload.preserveLegacy === true
+
+  if (isSystemCommandToolEvent(event, payload)) {
+    return true
+  }
 
   if (event.type === 'assistant.message.started') {
-    state.hasTranscriptEvents = true
+    if (!preserveLegacy) {
+      state.hasTranscriptEvents = true
+    }
     startTranscriptMessage(payload)
     return true
   }
 
   if (event.type === 'assistant.message.delta') {
-    state.hasTranscriptEvents = true
+    if (!preserveLegacy) {
+      state.hasTranscriptEvents = true
+    }
     appendTranscriptDelta(payload)
     return true
   }
 
   if (event.type === 'assistant.message.completed') {
-    state.hasTranscriptEvents = true
+    if (!preserveLegacy) {
+      state.hasTranscriptEvents = true
+    }
     completeTranscriptMessage(payload)
     return true
   }
@@ -437,6 +715,9 @@ function getStatusLabel(status) {
     timed_out: '超时',
     succeeded: '成功',
     queued: '排队中',
+    skipped: '已跳过',
+    data_ready: '资料可用',
+    compiling_wiki: '报告生成中',
   }
 
   return labels[status] || status
@@ -498,6 +779,13 @@ function resetRunState({ clear = false } = {}) {
   state.toolMessages.clear()
   state.stepMessages.clear()
   state.commandMessages.clear()
+  state.narrationCommandPanels.clear()
+  state.narrationDock = { collapsed: false }
+  state.executionNarration = createExecutionNarrationState()
+  state.executionNarrationEntry = null
+  executionNarrationDock.hidden = true
+  executionNarrationDock.innerHTML = ''
+  appRoot.classList.remove('narration-open')
   resetArtifactPanel()
   state.resultKeys.clear()
   state.metrics = {
@@ -604,7 +892,7 @@ function buildNodeNarrative(payload) {
 
   if (payload.node === 'resultValidator') {
     return summary.decision === 'accept'
-      ? '结果校验通过，资料足以支撑最终报告。'
+      ? '结果校验通过，资料足以支撑最终回答。'
       : '结果校验发现覆盖缺口，Agent 已记录缺口和重试建议。'
   }
 
@@ -726,6 +1014,10 @@ async function loadFullCommand(commandId, entry) {
   entry.outputPre.textContent = [argv, stdout, stderr].filter(Boolean).join('\n\n')
   entry.loaded = true
 
+  if (entry.panelKey && state.narrationCommandPanels.get(entry.panelKey)?.followOutput !== false) {
+    scrollCommandOutputToBottom(entry.outputPre)
+  }
+
   if (entry.loadButton) {
     entry.loadButton.textContent = '已加载完整输出'
     entry.loadButton.disabled = true
@@ -768,12 +1060,18 @@ function addResult(item) {
 
 function resetArtifactPanel() {
   state.artifactView = 'list'
-  state.artifactGroups = []
+  state.articleEntries = []
+  state.articleGroups = []
+  state.articleResultsEntry = null
   state.selectedArtifact = null
   state.artifactDetailCache.clear()
   state.artifactLoadingUrl = null
   state.artifactError = null
-  renderArtifactList()
+  setDetailPanelOpen(false)
+  renderArtifactEmpty(
+    '等待爬取数据',
+    'Agent 开始搜索后，这里会实时出现候选来源、抓取状态和可打开的文章详情。'
+  )
 }
 
 function setArtifactPanelTitle(title, showBack = false) {
@@ -781,13 +1079,13 @@ function setArtifactPanelTitle(title, showBack = false) {
   artifactBackButton.hidden = !showBack
 }
 
-function renderArtifactEmpty(title = '等待爬取结果', body = '任务完成后，这里会按平台展示可打开的 markdown 抓取详情。') {
+function renderArtifactEmpty(title = '等待爬取数据', body = 'Agent 开始搜索后，这里会实时出现候选来源、抓取状态和可打开的文章详情。') {
   setArtifactPanelTitle('爬取数据', false)
   artifactContent.innerHTML = ''
 
   const empty = createElement('div', 'artifact-empty')
   empty.append(
-    createElement('p', 'message-kicker', '暂无数据'),
+    createElement('p', 'message-kicker', '实时数据'),
     createElement('h2', '', title),
     createElement('p', '', body)
   )
@@ -799,31 +1097,31 @@ function renderArtifactList() {
   state.selectedArtifact = null
   state.artifactError = null
 
-  const itemCount = state.artifactGroups.reduce((total, group) => total + group.files.length, 0)
+  const itemCount = state.articleGroups.reduce((total, group) => total + group.articles.length, 0)
 
   if (itemCount === 0) {
     renderArtifactEmpty()
     return
   }
 
-  setArtifactPanelTitle(`爬取数据 · ${itemCount} 条`, false)
+  setArtifactPanelTitle(`爬取数据 · ${itemCount} 篇`, false)
   artifactContent.innerHTML = ''
 
   const list = createElement('div', 'artifact-list')
 
-  for (const group of state.artifactGroups) {
+  for (const group of state.articleGroups) {
     const groupEl = createElement('section', 'artifact-group')
     const head = createElement('div', 'artifact-group-head')
 
     head.append(
       createElement('h3', '', group.platform),
-      createElement('span', 'mini-badge completed', `${group.files.length} 条`)
+      createElement('span', 'mini-badge completed', `${group.articles.length} 篇`)
     )
 
     const rows = createElement('div', 'artifact-file-list')
 
-    for (const file of group.files) {
-      rows.append(createArtifactListButton(file))
+    for (const article of group.articles) {
+      rows.append(createArtifactListButton(article))
     }
 
     groupEl.append(head, rows)
@@ -833,18 +1131,97 @@ function renderArtifactList() {
   artifactContent.append(list)
 }
 
-function createArtifactListButton(file) {
-  const button = createElement('button', 'artifact-list-item', '')
-  const title = createElement('span', 'artifact-list-title', getArtifactTitle(file))
-  const meta = createElement('span', 'artifact-list-meta', `${file.platform || 'unknown'} · markdown`)
+function createArtifactListButton(article) {
+  const button = createElement('button', `artifact-list-item ${article.crawlStatus || ''}`, '')
+  const status = createElement('span', `artifact-list-status ${article.crawlStatus || 'pending'}`, article.detailStatus || '等待处理')
+  const title = createElement('span', 'artifact-list-title', article.title || '未命名文章')
+  const metaParts = [
+    article.source || 'unknown',
+    article.sourceKey,
+    article.detailStatus || (article.artifactUrl ? '已落盘' : '无正文'),
+  ].filter(Boolean)
+  const meta = createElement('span', 'artifact-list-meta', metaParts.join(' · '))
+
+  button.type = 'button'
+  button.append(status, title, meta)
+  button.addEventListener('click', () => {
+    openArtifactDetail(article)
+  })
+
+  return button
+}
+
+function createArticleResultButton(article) {
+  const button = createElement('button', 'article-result-item', '')
+  const title = createElement('span', 'article-result-title', article.title || '未命名文章')
+  const metaParts = [
+    article.source || 'unknown',
+    article.sourceKey,
+    article.detailStatus || (article.artifactUrl ? '已落盘' : '无正文'),
+  ].filter(Boolean)
+  const meta = createElement('span', 'article-result-meta', metaParts.join(' · '))
 
   button.type = 'button'
   button.append(title, meta)
   button.addEventListener('click', () => {
-    openArtifactDetail(file)
+    openArtifactDetail(article)
   })
 
   return button
+}
+
+function createArticleResultsContent() {
+  const itemCount = state.articleGroups.reduce((total, group) => total + group.articles.length, 0)
+  const content = createAssistantContent({
+    kicker: '爬取结果',
+    title: `按来源整理了 ${itemCount} 篇文章`,
+    body: '点击任意文章，在右侧查看正文、元信息和原文链接。',
+    status: 'completed',
+  })
+  const groups = createElement('div', 'article-result-groups')
+
+  content.classList.add('article-results')
+
+  for (const group of state.articleGroups) {
+    const groupEl = createElement('section', 'article-result-group')
+    const head = createElement('div', 'article-result-head')
+    const rows = createElement('div', 'article-result-list')
+
+    head.append(
+      createElement('h3', '', group.platform),
+      createElement('span', 'mini-badge completed', `${group.articles.length} 篇`)
+    )
+
+    for (const article of group.articles) {
+      rows.append(createArticleResultButton(article))
+    }
+
+    groupEl.append(head, rows)
+    groups.append(groupEl)
+  }
+
+  content.append(groups)
+  return content
+}
+
+function renderArticleResultsMessage() {
+  const itemCount = state.articleGroups.reduce((total, group) => total + group.articles.length, 0)
+
+  if (itemCount === 0) {
+    return
+  }
+
+  const content = createArticleResultsContent()
+
+  if (!state.articleResultsEntry) {
+    state.articleResultsEntry = addMessage('assistant', content)
+    return
+  }
+
+  state.articleResultsEntry.bubble.innerHTML = ''
+  state.articleResultsEntry.bubble.append(content)
+  messagesEl.append(state.articleResultsEntry.message)
+  scrollToBottom()
 }
 
 function updateArtifactPanelFromTask(task) {
@@ -852,32 +1229,39 @@ function updateArtifactPanelFromTask(task) {
     return
   }
 
-  state.artifactGroups = collectArtifactGroups(task.platforms)
+  state.articleEntries = mergeArticleEntries(state.articleEntries, collectPersistedTaskArticles(task))
+  state.articleGroups = groupArticleEntries(state.articleEntries)
+  renderArticleResultsMessage()
 
   if (state.artifactView === 'detail' && state.selectedArtifact) {
     return
   }
 
   renderArtifactList()
+  setDetailPanelOpen(state.articleEntries.length > 0)
 }
 
-function renderArtifactDetail(detail, file) {
-  const sourceUrl = getArtifactSourceUrl(detail)
+function updateArtifactPanelFromEvent() {
+}
+
+function renderArtifactDetail(detail, article) {
+  const sourceUrl = getArtifactSourceUrl(detail) || article.url || ''
 
   state.artifactView = 'detail'
-  setArtifactPanelTitle('爬取详情', true)
+  setDetailPanelOpen(true)
+  setArtifactPanelTitle('文章详情', true)
   artifactContent.innerHTML = ''
 
   const wrap = createElement('article', 'artifact-detail')
-  wrap.append(createElement('p', 'message-kicker', file.platform || 'markdown'))
-  wrap.append(createElement('h2', '', detail.title || getArtifactTitle(file)))
+  wrap.append(createElement('p', 'message-kicker', article.source || 'article'))
+  wrap.append(createElement('h2', '', detail.title || article.title || '未命名文章'))
 
   appendKeyValues(wrap, [
-    ['平台', detail.metadata['平台'] || file.platform],
-    ['类型', detail.metadata['类型'] || file.fileType],
+    ['来源', detail.metadata['平台'] || article.source],
+    ['类型', detail.metadata['类型'] || article.sourceKey],
     ['作者', detail.metadata['作者']],
     ['发布时间', detail.metadata['发布时间']],
-    ['详情状态', detail.metadata['详情状态']],
+    ['详情状态', detail.metadata['详情状态'] || article.detailStatus],
     ['URL', sourceUrl],
   ])
 
@@ -895,70 +1279,88 @@ function renderArtifactDetail(detail, file) {
   artifactContent.append(wrap)
 }
 
-function renderArtifactLoading(file) {
+function renderArtifactLoading(article) {
   state.artifactView = 'detail'
-  setArtifactPanelTitle('爬取详情', true)
+  setDetailPanelOpen(true)
+  setArtifactPanelTitle('文章详情', true)
   artifactContent.innerHTML = ''
 
   const loading = createElement('div', 'artifact-empty')
   loading.append(
-    createElement('p', 'message-kicker', file.platform || 'markdown'),
-    createElement('h2', '', getArtifactTitle(file)),
-    createElement('p', '', '正在加载爬取详情...')
+    createElement('p', 'message-kicker', article.source || 'article'),
+    createElement('h2', '', article.title || '未命名文章'),
+    createElement('p', '', '正在加载文章详情...')
   )
   artifactContent.append(loading)
 }
 
-function renderArtifactError(file, error) {
+function renderArtifactError(article, error) {
   state.artifactView = 'detail'
   state.artifactError = error
-  setArtifactPanelTitle('爬取详情', true)
+  setDetailPanelOpen(true)
+  setArtifactPanelTitle('文章详情', true)
   artifactContent.innerHTML = ''
 
   const wrap = createElement('div', 'artifact-empty failed')
   const retryButton = createElement('button', 'text-button', '重试加载详情')
 
   retryButton.type = 'button'
-  retryButton.addEventListener('click', () => openArtifactDetail(file, { force: true }))
+  retryButton.addEventListener('click', () => openArtifactDetail(article, { force: true }))
   wrap.append(
     createElement('p', 'message-kicker', '加载失败'),
-    createElement('h2', '', getArtifactTitle(file)),
+    createElement('h2', '', article.title || '未命名文章'),
     createElement('p', '', `详情加载失败：${error?.message || '稍后重试'}`),
     retryButton
   )
   artifactContent.append(wrap)
 }
 
-async function openArtifactDetail(file, { force = false } = {}) {
-  if (!file?.url) {
+async function openArtifactDetail(article, { force = false } = {}) {
+  if (!article) {
     return
   }
 
-  state.selectedArtifact = file
-  state.artifactLoadingUrl = file.url
-  renderArtifactLoading(file)
+  if (!article.artifactUrl) {
+    state.selectedArtifact = article
+    renderArtifactDetail(
+      {
+        title: article.title || '未命名文章',
+        metadata: {},
+        body: '该文章没有可读取的落盘正文。可以通过“打开来源”查看原文。',
+        raw: '',
+      },
+      article
+    )
+    return
+  }
 
-  if (!force && state.artifactDetailCache.has(file.url)) {
+  const fetchUrl = normalizeArtifactFetchUrl(article.artifactUrl)
+
+  state.selectedArtifact = article
+  state.artifactLoadingUrl = fetchUrl
+  renderArtifactLoading(article)
+
+  if (!force && state.artifactDetailCache.has(fetchUrl)) {
     state.artifactLoadingUrl = null
-    renderArtifactDetail(state.artifactDetailCache.get(file.url), file)
+    renderArtifactDetail(state.artifactDetailCache.get(fetchUrl), article)
     return
   }
 
   try {
-    const response = await fetch(file.url)
+    const response = await fetch(fetchUrl)
 
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`)
     }
 
-    const detail = parseArtifactMarkdown(await response.text(), getArtifactTitle(file))
+    const detail = parseArtifactMarkdown(await response.text(), article.title || '未命名文章')
 
-    state.artifactDetailCache.set(file.url, detail)
+    state.artifactDetailCache.set(fetchUrl, detail)
     state.artifactLoadingUrl = null
-    renderArtifactDetail(detail, file)
+    renderArtifactDetail(detail, article)
   } catch (error) {
     state.artifactLoadingUrl = null
-    renderArtifactError(file, error)
+    renderArtifactError(article, error)
   }
 }
 
@@ -1059,6 +1461,10 @@ function applySnapshot(task) {
 
   const isFinished = ['completed', 'completed_with_errors', 'failed'].includes(task.status)
 
+  if (!isFinished && task.dataReadyAt && task.reportStatus === 'compiling') {
+    setConnectionStatus('资料可用，报告生成中', 'running')
+  }
+
   if (isFinished) {
     stopRuntime()
     setConnectionStatus(task.status === 'failed' ? '任务失败' : '任务完成', task.status === 'failed' ? 'failed' : '')
@@ -1081,11 +1487,18 @@ function applyTaskEvent(event) {
     return
   }
 
-  if (applyTranscriptEvent(event)) {
+  const payload = event.payload || {}
+  updateArtifactPanelFromEvent(event)
+  const narrated = applyExecutionNarration(event)
+
+  if (narrated) {
+    applyLegacySideEffects(event, payload)
     return
   }
 
-  const payload = event.payload || {}
+  if (applyTranscriptEvent(event)) {
+    return
+  }
 
   if (state.hasTranscriptEvents) {
     applyLegacySideEffects(event, payload)
@@ -1140,13 +1553,31 @@ function applyTaskEvent(event) {
     return
   }
 
+  if (event.type === 'task.data_ready') {
+    state.metrics.errorCount = payload.errorCount ?? state.metrics.errorCount
+    state.metrics.itemCount = payload.itemCount ?? state.metrics.itemCount
+    setConnectionStatus('资料可用，报告生成中', 'running')
+    addMessage(
+      'assistant',
+      createAssistantContent({
+        kicker: '资料可用',
+        title: '已抓取到可用资料',
+        body: `当前有效证据 ${state.metrics.itemCount} 条，Wiki 内容正在后台生成。右侧文章详情会先同步更新。`,
+        status: 'running',
+      }),
+      { compact: true }
+    )
+    fetchTaskDetail()
+    return
+  }
+
   if (event.type === 'wiki.completed') {
     addMessage(
       'assistant',
       createAssistantContent({
         kicker: '报告生成',
-        title: 'Wiki 报告已生成',
-        body: `生成 ${payload.pageCount || 0} 个页面，最终回答会在任务结束后返回。右侧会同步展示可查看的爬取数据。`,
+        title: 'Wiki 内容已生成',
+        body: `生成 ${payload.pageCount || 0} 个页面，最终回答会在任务结束后返回。右侧会同步展示可查看的文章详情。`,
         status: 'completed',
       }),
       { compact: true }
@@ -1214,6 +1645,14 @@ function applyLegacySideEffects(event, payload) {
     return
   }
 
+  if (event.type === 'task.data_ready') {
+    state.metrics.errorCount = payload.errorCount ?? state.metrics.errorCount
+    state.metrics.itemCount = payload.itemCount ?? state.metrics.itemCount
+    setConnectionStatus('资料可用，报告生成中', 'running')
+    fetchTaskDetail()
+    return
+  }
+
   if (event.type === 'task.completed' || event.type === 'task.failed') {
     const failed = event.type === 'task.failed' || payload.finalStatus === 'failed'
 
@@ -1222,6 +1661,7 @@ function applyLegacySideEffects(event, payload) {
     state.metrics.errorCount = payload.errorCount ?? state.metrics.errorCount
     state.metrics.itemCount = payload.itemCount ?? state.metrics.itemCount
     fetchTaskDetail()
+    fetchFinalAnswer()
   }
 }
 
@@ -1404,10 +1844,13 @@ recentTasksButton.addEventListener('click', () => {
 })
 
 artifactBackButton.addEventListener('click', () => {
+  state.artifactView = 'list'
+  state.selectedArtifact = null
   renderArtifactList()
+  setDetailPanelOpen(state.articleEntries.length > 0)
 })
 
-renderArtifactList()
+setDetailPanelOpen(false)
 
 for (const prompt of examplePrompts) {
   prompt.addEventListener('click', () => {
@@ -1416,4 +1859,4 @@ for (const prompt of examplePrompts) {
   })
 }
 
-document.querySelector('#agent-demo-root').dataset.ready = 'true'
+appRoot.dataset.ready = 'true'

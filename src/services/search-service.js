@@ -11,6 +11,9 @@ export function createSearchService({
   dataDir = buildDefaultDataDir(),
   publicBaseUrl,
   workflowDebugLogs = false,
+  workflowDiscoveryConcurrency,
+  workflowDetailConcurrency,
+  workflowSourceFailureThreshold,
   wikiCompileTimeoutMs,
   wikiCompileMaxItems,
   wikiSourceMaxChars,
@@ -26,6 +29,9 @@ export function createSearchService({
       maxSourceChars: wikiSourceMaxChars,
     }),
     wikiCompileMaxItems,
+    discoveryConcurrency: workflowDiscoveryConcurrency,
+    detailConcurrency: workflowDetailConcurrency,
+    sourceFailureThreshold: workflowSourceFailureThreshold,
     debugLogs: workflowDebugLogs,
   }),
   scheduleTask = queueMicrotask,
@@ -50,6 +56,7 @@ export function createSearchService({
 
             currentTaskRecord.status = 'failed'
             currentTaskRecord.finishedAt = finishedAt
+            currentTaskRecord.reportStatus = 'failed'
             currentTaskRecord.activeNode = null
             currentTaskRecord.lastEventAt = finishedAt
             currentTaskRecord.progress = {
@@ -77,10 +84,25 @@ export function createSearchService({
     return taskStore.getTaskDetail(taskId)
   }
 
+  async function listRecentTasks(options) {
+    return taskStore.listRecentTasks(options)
+  }
+
+  async function getCommandDetail(taskId, commandId) {
+    return taskStore.getCommandDetail(taskId, commandId)
+  }
+
+  async function getFinalAnswer(taskId) {
+    return taskStore.getFinalAnswer(taskId)
+  }
+
   return {
     createTask,
+    getCommandDetail,
+    getFinalAnswer,
     getTask,
     getTaskDetail,
+    listRecentTasks,
     taskStore,
     workflowRunner,
   }

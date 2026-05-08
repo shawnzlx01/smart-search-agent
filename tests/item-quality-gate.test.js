@@ -165,6 +165,59 @@ test('item quality gate accepts core topic with one requested facet', () => {
   )
 })
 
+test('item quality gate accepts Chinese composite AI agent search market matches', () => {
+  const searchMarketPlan = {
+    focusTopic: 'AI Agent 搜索产品市场动态',
+    keywords: [
+      'AI Agent 搜索产品 最新发布',
+      'AI Agent 搜索工具 新品上线',
+      'AI agent search products latest launches',
+      'AI agent search startup market growth competition',
+    ],
+    sourcePlans: [
+      {
+        sourceKey: '36kr.search',
+        keywords: [
+          'AI Agent 搜索产品 最新发布',
+          'AI Agent 搜索工具 新品上线',
+          'AI agent search products latest launches',
+        ],
+        discoveryLimit: 10,
+      },
+    ],
+  }
+
+  const result = evaluateItemQuality({
+    query: '调研最近 AI Agent 搜索产品的市场动态',
+    plan: searchMarketPlan,
+    item: {
+      itemId: 'item_search_market',
+      source: '36kr',
+      sourceKey: '36kr.search',
+      contentType: 'article',
+      title: 'Websearch.Plus：瞄准AI Agent的亿万级搜索市场，打造超高性价比搜索工具',
+      url: 'https://36kr.com/p/3391373618039168',
+      detailStatus: 'succeeded',
+      articleContent:
+        'Websearch.Plus 面向 AI Agent 搜索工具市场，提供多平台搜索和数据抓取能力。该产品定位搜索产品市场，关注智能体检索、搜索引擎、企业级工具和商业化增长。',
+    },
+    seenUrls: new Set(),
+  })
+
+  expect(result).toEqual(
+    expect.objectContaining({
+      decision: 'accept',
+      accepted: true,
+      reasons: [],
+      matchedKeywords: expect.arrayContaining([
+        'AI Agent 搜索产品市场动态',
+        'AI Agent 搜索产品 最新发布',
+      ]),
+    })
+  )
+  expect(result.score).toBeGreaterThanOrEqual(0.25)
+})
+
 test('item quality gate accepts substantive discussion posts with core topic match', () => {
   const discussionPlan = {
     focusTopic: 'AI Agent',
@@ -219,7 +272,43 @@ test('item quality gate accepts substantive discussion posts with core topic mat
   expect(result.score).toBeGreaterThanOrEqual(0.25)
 })
 
-test('item quality gate rejects near-miss non-AI agent content', () => {
+test('item quality gate accepts low-relevance article content with a quality flag', () => {
+  const broadPlan = {
+    focusTopic: 'AI Agent',
+    keywords: [
+      'AI Agent 融资动态',
+      'AI Agent 产品发布',
+    ],
+    sourcePlans: [],
+  }
+  const result = evaluateItemQuality({
+    query: 'AI Agent',
+    plan: broadPlan,
+    item: {
+      itemId: 'item_generic_core_only',
+      source: '36kr',
+      sourceKey: '36kr.search',
+      contentType: 'article',
+      title: 'AI Agent 应用观察',
+      url: 'https://36kr.com/p/generic-core-only',
+      detailStatus: 'succeeded',
+      articleContent: '这篇文章泛泛讨论 AI Agent 的应用背景和技术概念，只提供定义、场景和基础观点。',
+    },
+    seenUrls: new Set(),
+  })
+
+  expect(result).toEqual(
+    expect.objectContaining({
+      decision: 'accept',
+      accepted: true,
+      reasons: [],
+      qualityFlags: expect.arrayContaining(['LOW_RELEVANCE']),
+    })
+  )
+  expect(result.score).toBeLessThan(0.4)
+})
+
+test('item quality gate accepts near-miss content with a low-relevance flag', () => {
   const result = evaluateItemQuality({
     query: 'AI Agent 行业资讯',
     plan,
@@ -237,14 +326,15 @@ test('item quality gate rejects near-miss non-AI agent content', () => {
 
   expect(result).toEqual(
     expect.objectContaining({
-      decision: 'reject',
-      accepted: false,
-      reasons: expect.arrayContaining(['LOW_RELEVANCE']),
+      decision: 'accept',
+      accepted: true,
+      reasons: [],
+      qualityFlags: expect.arrayContaining(['LOW_RELEVANCE']),
     })
   )
 })
 
-test('item quality gate rejects low relevance content', () => {
+test('item quality gate accepts low relevance content with a low-relevance flag', () => {
   const result = evaluateItemQuality({
     query: 'AI Agent 行业资讯',
     plan,
@@ -262,9 +352,37 @@ test('item quality gate rejects low relevance content', () => {
 
   expect(result).toEqual(
     expect.objectContaining({
-      decision: 'reject',
-      accepted: false,
-      reasons: expect.arrayContaining(['LOW_RELEVANCE']),
+      decision: 'accept',
+      accepted: true,
+      reasons: [],
+      qualityFlags: expect.arrayContaining(['LOW_RELEVANCE']),
+    })
+  )
+})
+
+test('item quality gate accepts search-only content when it has a snippet and url', () => {
+  const result = evaluateItemQuality({
+    query: 'AI Agent 行业资讯',
+    plan,
+    item: {
+      itemId: 'item_search_only',
+      source: 'google-news',
+      sourceKey: 'google-news.search',
+      title: 'AI Agent 行业资讯快讯',
+      url: 'https://example.com/search-only',
+      detailStatus: 'search_only',
+      snippet: 'AI Agent 行业资讯 搜索摘要，可用于后续人工查看。',
+      articleContent: null,
+      transcript: null,
+    },
+    seenUrls: new Set(),
+  })
+
+  expect(result).toEqual(
+    expect.objectContaining({
+      decision: 'accept',
+      accepted: true,
+      reasons: [],
     })
   )
 })

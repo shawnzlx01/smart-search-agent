@@ -7,16 +7,16 @@
     <link rel="stylesheet" href="/assets/app.css">
   </head>
   <body>
-    <main id="agent-demo-root" class="app-shell">
+    <main id="smart-search-root" class="app-shell">
       <aside class="task-sidebar" aria-label="Task navigation">
         <div class="brand-block">
           <p class="eyebrow">Smart Search Agent</p>
           <h1>搜索智能体</h1>
-          <p class="tagline">可追溯对话：从问题、计划、命令、证据到最终报告，每一步都看得见。</p>
+          <p class="tagline">把问题转成搜索计划、资料抓取和最终回答，过程清晰，结果可用。</p>
         </div>
 
         <div class="sidebar-section">
-          <p class="section-label">新任务示例</p>
+          <p class="section-label">快捷任务</p>
           <div class="quick-actions">
             <button class="example-prompt" type="button" data-query="调研最近 AI Agent 搜索产品的市场动态">
               调研最近 AI Agent 搜索产品的市场动态
@@ -49,11 +49,11 @@
         </div>
       </aside>
 
-      <section class="chat-workspace" aria-label="Agent conversation workspace">
+      <section class="chat-workspace" aria-label="Research workspace">
         <header class="workspace-header">
           <div>
             <p class="eyebrow">Workspace</p>
-            <h2>可追溯对话</h2>
+            <h2>调研工作台</h2>
           </div>
           <div class="topbar-status">
             <span id="connectionStatus" class="status-pill">待命</span>
@@ -66,11 +66,11 @@
             <article class="message assistant-message">
               <div class="avatar">AI</div>
               <div class="bubble">
-                <p class="message-kicker">可追溯对话</p>
-                <h2>把 Agent 的真实执行过程讲清楚</h2>
+                <p class="message-kicker">Agent 工作台</p>
+                <h2>输入问题，启动 Agent 调研</h2>
                 <p>
-                  输入调研问题后，中间区域会展示规划、评估、命令执行、有效证据和最终回答。
-                  右侧会按平台整理爬取到的 markdown 数据，点击条目可查看完整详情。
+                  中间区域会展示计划、执行进度和最终回答。
+                  右侧会同步沉淀候选来源、抓取状态和可打开的正文详情。
                 </p>
               </div>
             </article>
@@ -78,6 +78,7 @@
         </section>
 
         <section class="composer-wrap" aria-label="Search controls">
+          <div id="executionNarrationDock" class="execution-narration-dock" aria-live="polite" hidden></div>
           <form id="searchForm" class="composer">
             <input
               id="queryInput"
@@ -90,10 +91,10 @@
         </section>
       </section>
 
-      <aside id="artifactPanel" class="artifact-panel" aria-label="Crawled data">
+      <aside id="artifactPanel" class="artifact-panel" aria-label="Crawl data" hidden>
         <header class="artifact-panel-header">
           <div>
-            <p class="eyebrow">Artifacts</p>
+            <p class="eyebrow">Crawl Data</p>
             <h2 id="artifactPanelTitle">爬取数据</h2>
           </div>
           <button id="artifactBackButton" class="ghost-button artifact-back-button" type="button" hidden>
@@ -103,9 +104,9 @@
 
         <section id="artifactContent" class="artifact-content" aria-live="polite">
           <div class="artifact-empty">
-            <p class="message-kicker">暂无数据</p>
-            <h2>等待爬取结果</h2>
-            <p>任务完成后，这里会按平台展示可打开的 markdown 抓取详情。</p>
+            <p class="message-kicker">实时数据</p>
+            <h2>等待爬取数据</h2>
+            <p>Agent 开始搜索后，这里会实时出现候选来源、抓取状态和可打开的文章详情。</p>
           </div>
         </section>
       </aside>

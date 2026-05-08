@@ -36,11 +36,18 @@ export function createTaskEventHub({
   const publishQueuesByTaskId = new Map()
   const lastSequenceByTaskId = new Map()
 
-  async function listEvents(taskId) {
+  async function listEvents(taskId, options = {}) {
     const eventPath = resolveTaskEventPath(dataDir, taskId)
+    const afterSequence = Number.parseInt(options.afterSequence ?? '', 10)
 
     try {
-      return parseEventLines(await readFile(eventPath, 'utf8'))
+      const events = parseEventLines(await readFile(eventPath, 'utf8'))
+
+      if (!Number.isInteger(afterSequence) || afterSequence < 0) {
+        return events
+      }
+
+      return events.filter((event) => Number.isInteger(event?.sequence) && event.sequence > afterSequence)
     } catch (error) {
       if (error.code === 'ENOENT') {
         return []

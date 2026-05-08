@@ -138,7 +138,11 @@ test('workflow publishes node, command, item, wiki, and task events', async () =
       },
       resultValidator: createAcceptingResultValidator(),
       commandExecutor: {
-        async execute(command) {
+        async execute(command, stream = {}) {
+          if (typeof stream.onStdout === 'function') {
+            stream.onStdout(command.phase === 'discovery' ? '[{"title":"' : '{"title":"')
+          }
+
           return {
             stdout:
               command.phase === 'discovery'
@@ -183,16 +187,105 @@ test('workflow publishes node, command, item, wiki, and task events', async () =
 
     expect(eventTypes).toEqual(
       expect.arrayContaining([
+        'tool.call.started',
+        'tool.call.delta',
+        'tool.call.completed',
+        'tool.output.delta',
         'node.started',
         'node.completed',
         'command.started',
-        'command.completed',
-        'item.accepted',
-        'wiki.completed',
-        'task.completed',
-      ])
-    )
+      'command.completed',
+      'item.accepted',
+      'task.data_ready',
+      'wiki.completed',
+      'task.completed',
+    ])
+  )
     expect(publishedEvents.every((event) => event.taskId === 'task_workflow_events')).toBe(true)
+    const resultValidatorMessageEvents = publishedEvents.filter(
+      (event) => event.payload?.phase === 'resultValidator'
+    )
+    const resultValidatorMessageText = resultValidatorMessageEvents
+      .filter((event) => event.type === 'assistant.message.delta')
+      .map((event) => event.payload.content)
+      .join('')
+
+    expect(resultValidatorMessageEvents[0]?.type).toBe('assistant.message.started')
+    expect(resultValidatorMessageEvents.at(-1)?.type).toBe('assistant.message.completed')
+    expect(
+      resultValidatorMessageEvents.filter((event) => event.type === 'assistant.message.delta').length
+    ).toBeGreaterThan(0)
+    expect(resultValidatorMessageEvents[0].payload).toEqual(
+      expect.objectContaining({
+        messageId: expect.stringContaining('result_validator_'),
+        phase: 'resultValidator',
+        title: '结果校验输出',
+        preserveLegacy: true,
+      })
+    )
+    expect(resultValidatorMessageText).toContain('结果校验通过')
+    expect(resultValidatorMessageText).toContain('满意度 0.94')
+    expect(resultValidatorMessageText).toContain('覆盖率 0.9')
+    expect(publishedEvents).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.call.started',
+        payload: expect.objectContaining({
+          toolCallId: expect.stringContaining('tool_'),
+          name: 'demo.search',
+          label: '搜索发现',
+          status: 'running',
+          inputSummary: expect.stringContaining('AI Agent'),
+        }),
+      })
+    )
+    const resultValidatorCompletedIndex = publishedEvents.findIndex(
+      (event) => event.type === 'node.completed' && event.payload?.node === 'resultValidator'
+    )
+    const dataReadyIndex = eventTypes.indexOf('task.data_ready')
+
+    expect(dataReadyIndex).toBeGreaterThan(resultValidatorCompletedIndex)
+    expect(dataReadyIndex).toBeLessThan(eventTypes.indexOf('wiki.completed'))
+    expect(publishedEvents).toContainEqual(
+      expect.objectContaining({
+        type: 'task.data_ready',
+        payload: expect.objectContaining({
+          taskId: 'task_workflow_events',
+          itemCount: 1,
+          reportStatus: 'compiling',
+        }),
+      })
+    )
+    expect(publishedEvents).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.call.delta',
+        payload: expect.objectContaining({
+          toolCallId: expect.any(String),
+          content: expect.stringContaining('AI Agent'),
+        }),
+      })
+    )
+    expect(publishedEvents).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.output.delta',
+        payload: expect.objectContaining({
+          toolCallId: expect.any(String),
+          commandId: expect.any(String),
+          stream: 'stdout',
+          content: expect.any(String),
+        }),
+      })
+    )
+    expect(publishedEvents).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.call.completed',
+        payload: expect.objectContaining({
+          toolCallId: expect.any(String),
+          name: 'demo.search',
+          status: 'succeeded',
+          outputSummary: expect.stringContaining('完成'),
+        }),
+      })
+    )
     expect(publishedEvents).toContainEqual(
       expect.objectContaining({
         type: 'command.completed',

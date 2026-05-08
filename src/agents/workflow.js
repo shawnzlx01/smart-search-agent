@@ -38,6 +38,8 @@ const workflowStateSchema = new StateSchema({
 })
 
 const MIN_USABLE_PLAN_EVALUATION_SCORE = 0.6
+const MIN_PROCEEDABLE_PLAN_REVISION_SCORE = 0.75
+const DEFAULT_ASSISTANT_MESSAGE_CHUNK_SIZE = 28
 
 function createCommandId(phase) {
   return `cmd_${phase}_${crypto.randomUUID().slice(0, 8)}`
@@ -45,6 +47,39 @@ function createCommandId(phase) {
 
 function createItemId() {
   return `item_${crypto.randomUUID().slice(0, 8)}`
+}
+
+function normalizeDedupeUrl(value) {
+  const rawValue = String(value ?? '').trim()
+
+  if (!rawValue) {
+    return ''
+  }
+
+  try {
+    const url = new URL(rawValue)
+
+    url.hash = ''
+    url.hostname = url.hostname.toLowerCase()
+
+    if (url.pathname.length > 1) {
+      url.pathname = url.pathname.replace(/\/+$/g, '')
+    }
+
+    return url.toString()
+  } catch {
+    return rawValue.replace(/#.*$/g, '').replace(/\/+$/g, '')
+  }
+}
+
+function itemDedupeKey(item) {
+  const url = normalizeDedupeUrl(item?.url)
+
+  if (url) {
+    return `url:${url}`
+  }
+
+  return `item:${item?.itemId || item?.title || crypto.randomUUID()}`
 }
 
 function dedupeCandidates(candidates) {
@@ -63,6 +98,34 @@ function dedupeCandidates(candidates) {
     seenKeys.add(dedupeKey)
     return true
   })
+}
+
+function commandDedupeKey(command) {
+  return JSON.stringify({
+    phase: command?.phase ?? null,
+    sourceKey: command?.sourceKey ?? null,
+    keyword: command?.keyword ?? null,
+    targetRef: command?.targetRef ?? null,
+    argv: Array.isArray(command?.argv) ? command.argv : [],
+  })
+}
+
+function dedupeCommands(commands) {
+  const seenKeys = new Set()
+  const dedupedCommands = []
+
+  for (const command of Array.isArray(commands) ? commands : []) {
+    const key = commandDedupeKey(command)
+
+    if (seenKeys.has(key)) {
+      continue
+    }
+
+    seenKeys.add(key)
+    dedupedCommands.push(command)
+  }
+
+  return dedupedCommands
 }
 
 function rankCandidatesByPlan(candidates, plan, targetItemCount) {
@@ -144,14 +207,29 @@ function rankCandidatesByPlan(candidates, plan, targetItemCount) {
 }
 
 function mergeItemIndex(items) {
-  return items.map((item) => ({
-    itemId: item.itemId,
-    source: item.source,
-    sourceKey: item.sourceKey,
-    title: item.title,
-    url: item.url,
-    detailStatus: item.detailStatus,
-  }))
+  const seenKeys = new Set()
+  const mergedItems = []
+
+  for (const item of items) {
+    const key = itemDedupeKey(item)
+
+    if (seenKeys.has(key)) {
+      continue
+    }
+
+    seenKeys.add(key)
+    mergedItems.push({
+      itemId: item.itemId,
+      source: item.source,
+      sourceKey: item.sourceKey,
+      title: item.title,
+      url: item.url,
+      detailStatus: item.detailStatus,
+      qualityFlags: Array.isArray(item.qualityFlags) ? item.qualityFlags : [],
+    })
+  }
+
+  return mergedItems
 }
 
 function collectCommandIds(items, field) {
@@ -578,8 +656,25 @@ function isUsablePlanEvaluation(evaluation) {
   return Number.isFinite(evaluation?.score) && evaluation.score >= MIN_USABLE_PLAN_EVALUATION_SCORE
 }
 
+function hasBlockingPlanEvaluationProblems(evaluation) {
+  return Array.isArray(evaluation?.blockingProblems) && evaluation.blockingProblems.length > 0
+}
+
+function isProceedablePlanRevision(evaluation) {
+  return (
+    evaluation?.decision === 'revise' &&
+    Number.isFinite(evaluation.score) &&
+    evaluation.score >= MIN_PROCEEDABLE_PLAN_REVISION_SCORE &&
+    !hasBlockingPlanEvaluationProblems(evaluation)
+  )
+}
+
 function shouldProceedAfterPlanEvaluation({ evaluation, retryCount, maxRetryCount, plan }) {
   if (evaluation?.decision === 'accept' || evaluation?.isMatch) {
+    return true
+  }
+
+  if (isProceedablePlanRevision(evaluation) && hasExecutableSourcePlans(plan)) {
     return true
   }
 
@@ -675,6 +770,94 @@ function summarizeCommandRun(commandRun) {
   }
 }
 
+function commandExecutionErrorResult(error, startedAt) {
+  return {
+    durationMs: Date.now() - startedAt,
+    exitCode: 1,
+    stdout: '',
+    stderr: error?.message ?? 'Command execution failed',
+    opencliError: {
+      name: error?.name ?? 'Error',
+      message: error?.message ?? 'Command execution failed',
+      code: error?.code ?? null,
+    },
+  }
+}
+
+function createStableToolCallId(command) {
+  const stableValue = String(
+    command?.commandId || `${command?.phase || 'tool'}_${command?.sourceKey || ''}`
+  )
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 80)
+
+  return `tool_${stableValue || crypto.randomUUID().slice(0, 8)}`
+}
+
+function labelForCommand(command) {
+  if (command?.phase === 'discovery') {
+    return '搜索发现'
+  }
+
+  if (command?.phase === 'detail') {
+    return '读取来源'
+  }
+
+  return '工具调用'
+}
+
+function inputSummaryForCommand(command) {
+  if (command?.keyword) {
+    return `关键词：${command.keyword}`
+  }
+
+  if (command?.targetRef) {
+    return `目标：${command.targetRef}`
+  }
+
+  if (Array.isArray(command?.argv) && command.argv.length > 0) {
+    return `命令：${command.argv.join(' ')}`
+  }
+
+  return `${command?.phase || 'command'} 工具调用`
+}
+
+function outputSummaryForCommand(commandRun) {
+  const status = commandRun?.status || 'completed'
+  const duration = Number.isFinite(commandRun?.durationMs) ? `，耗时 ${commandRun.durationMs}ms` : ''
+  const exit = Number.isInteger(commandRun?.exitCode) ? `，退出码 ${commandRun.exitCode}` : ''
+  const preview = commandRun?.stdoutPreview || commandRun?.stderrPreview || ''
+  const previewText = preview ? `。输出摘要：${preview.slice(0, 120)}` : ''
+
+  return `工具调用${status === 'succeeded' ? '完成' : '结束'}${duration}${exit}${previewText}`
+}
+
+function summarizeToolCallStart(command) {
+  return {
+    toolCallId: createStableToolCallId(command),
+    commandId: command.commandId ?? null,
+    name: command.sourceKey || command.source || command.phase || 'tool',
+    label: labelForCommand(command),
+    status: 'running',
+    inputSummary: inputSummaryForCommand(command),
+  }
+}
+
+function summarizeToolCallEnd(commandRun) {
+  const outputSummary = outputSummaryForCommand(commandRun)
+
+  return {
+    toolCallId: createStableToolCallId(commandRun),
+    commandId: commandRun.commandId ?? null,
+    name: commandRun.sourceKey || commandRun.source || commandRun.phase || 'tool',
+    label: labelForCommand(commandRun),
+    status: commandRun.status || 'completed',
+    outputSummary,
+    errorSummary: commandRun.status === 'failed' ? outputSummary : null,
+  }
+}
+
 function summarizeCandidates(candidates) {
   return {
     candidateCount: candidates.length,
@@ -701,12 +884,185 @@ function summarizeItems(items, finalStatus) {
   }
 }
 
+function isFailedCommandRun(commandRun) {
+  return (
+    commandRun?.status === 'failed' ||
+    (Number.isInteger(commandRun?.exitCode) && commandRun.exitCode !== 0)
+  )
+}
+
+function normalizeEvaluationLogAttempt(attempt) {
+  return {
+    ...attempt,
+    decision: attempt?.decision ?? (attempt?.isMatch ? 'accept' : 'reject'),
+  }
+}
+
+function normalizeCommandFailure(commandRun) {
+  if (commandRun?.opencliError) {
+    return commandRun
+  }
+
+  return {
+    ...commandRun,
+    opencliError: {
+      message: commandRun?.stderr || `Command exited with ${commandRun?.exitCode ?? 'unknown'}`,
+    },
+  }
+}
+
+function buildCompactAgentLog(taskRecord) {
+  const diagnostics = taskRecord.diagnostics ?? {}
+  const rejectedItems = Array.isArray(diagnostics.rejectedItems) ? diagnostics.rejectedItems : []
+  const commandFailures = [
+    ...(Array.isArray(taskRecord.discoveryCommands) ? taskRecord.discoveryCommands : []),
+    ...(Array.isArray(taskRecord.detailCommands) ? taskRecord.detailCommands : []),
+  ].filter(isFailedCommandRun).map(normalizeCommandFailure)
+
+  return {
+    taskId: taskRecord.taskId,
+    requestId: taskRecord.requestId ?? null,
+    query: taskRecord.query,
+    status: taskRecord.status,
+    createdAt: taskRecord.createdAt ?? null,
+    startedAt: taskRecord.startedAt ?? null,
+    finishedAt: taskRecord.finishedAt ?? null,
+    summary: {
+      acceptedItemCount: Array.isArray(taskRecord.itemIndex) ? taskRecord.itemIndex.length : 0,
+      rejectedItemCount: rejectedItems.length,
+      errorCount: Array.isArray(taskRecord.errors) ? taskRecord.errors.length : 0,
+      retryCount: taskRecord.retryCount ?? 0,
+    },
+    plannerAttempts: Array.isArray(taskRecord.plannerAttempts) ? taskRecord.plannerAttempts : [],
+    evaluatorAttempts: Array.isArray(taskRecord.evaluationAttempts)
+      ? taskRecord.evaluationAttempts.map(normalizeEvaluationLogAttempt)
+      : [],
+    resultValidationAttempts: Array.isArray(taskRecord.resultValidationAttempts)
+      ? taskRecord.resultValidationAttempts
+      : [],
+    itemDecisions: rejectedItems,
+    commandFailures,
+    score: buildRunScore(taskRecord),
+  }
+}
+
+function getMessageChunkText(messageChunk) {
+  if (typeof messageChunk?.content === 'string') {
+    return messageChunk.content
+  }
+
+  if (Array.isArray(messageChunk?.contentBlocks)) {
+    return messageChunk.contentBlocks
+      .map((block) => block?.text || block?.reasoning || '')
+      .join('')
+  }
+
+  if (Array.isArray(messageChunk?.content)) {
+    return messageChunk.content
+      .map((block) =>
+        typeof block === 'string' ? block : block?.text || block?.reasoning || ''
+      )
+      .join('')
+  }
+
+  return ''
+}
+
+function normalizeGraphStreamChunk(chunk) {
+  if (Array.isArray(chunk) && typeof chunk[0] === 'string') {
+    return {
+      mode: chunk[0],
+      value: chunk[1],
+    }
+  }
+
+  return {
+    mode: 'values',
+    value: chunk,
+  }
+}
+
 function summarizeWiki(manifest) {
   return {
     pageCount: manifest?.pageCount ?? 0,
     indexUrl: manifest?.entryPage?.publicUrl ?? null,
     overviewUrl: manifest?.overviewPage?.publicUrl ?? null,
   }
+}
+
+function createAssistantMessageId(prefix, taskId, attempt) {
+  return `${prefix}_${taskId || 'task'}_${attempt ?? 0}`.replace(/[^a-zA-Z0-9_-]+/g, '_')
+}
+
+function splitAssistantMessageText(text, chunkSize = DEFAULT_ASSISTANT_MESSAGE_CHUNK_SIZE) {
+  const value = String(text || '').trim()
+
+  if (!value) {
+    return []
+  }
+
+  const chunks = []
+
+  for (let cursor = 0; cursor < value.length; cursor += chunkSize) {
+    chunks.push(value.slice(cursor, cursor + chunkSize))
+  }
+
+  return chunks
+}
+
+function formatResultValidationScore(value) {
+  return value === null || value === undefined ? '可用' : String(value)
+}
+
+function buildResultValidatorTranscriptText(validation, summary) {
+  const isTimeout = validation?.timedOut === true
+  const decision = validation?.decision ?? summary?.decision
+  const lead = isTimeout
+    ? '结果校验超时，保留已有资料继续生成报告'
+    : decision === 'accept'
+      ? '结果校验通过'
+      : decision === 'retry'
+        ? '结果校验需要补搜'
+        : '结果校验未通过'
+  const lines = [
+    `${lead}。满意度 ${formatResultValidationScore(validation?.satisfactionScore)}，覆盖率 ${formatResultValidationScore(validation?.coverageScore)}。`,
+  ]
+
+  if (validation?.validatorStage) {
+    lines.push(`校验阶段 ${validation.validatorStage}。`)
+  }
+
+  if (validation?.retryReason) {
+    lines.push(`原因：${validation.retryReason}`)
+  }
+
+  const missingAspects = formatTextList(validation?.missingAspects)
+
+  if (missingAspects) {
+    lines.push(`覆盖缺口：${missingAspects}`)
+  }
+
+  const sourceGaps = formatTextList(validation?.sourceGaps)
+
+  if (sourceGaps) {
+    lines.push(`来源缺口：${sourceGaps}`)
+  }
+
+  const retryKeywords = formatTextList(validation?.retryKeywords)
+
+  if (retryKeywords) {
+    lines.push(`补搜关键词：${retryKeywords}`)
+  }
+
+  const retrySourceAdvice = formatTextList(validation?.retrySourceAdvice)
+
+  if (retrySourceAdvice) {
+    lines.push(`来源建议：${retrySourceAdvice}`)
+  }
+
+  lines.push(`下一步 ${summary?.nextAction || '继续工作流'}。`)
+
+  return lines.join('')
 }
 
 async function runWithConcurrency(items, limit, worker, onResult = null) {
@@ -751,6 +1107,7 @@ export function createWorkflowRunner({
   targetItemCount = 100,
   discoveryConcurrency = 3,
   detailConcurrency = 2,
+  sourceFailureThreshold = 3,
 } = {}) {
   function logWorkflowDebugInfo(entry) {
     if (debugLogs) {
@@ -779,6 +1136,33 @@ export function createWorkflowRunner({
         detail: error?.message ?? 'Task event publish failed',
       })
     }
+  }
+
+  async function publishAssistantMessage(taskId, { messageId, phase, title, text, preserveLegacy = false }) {
+    const chunks = splitAssistantMessageText(text)
+
+    if (chunks.length === 0) {
+      return
+    }
+
+    const basePayload = {
+      messageId,
+      phase,
+      title,
+      preserveLegacy,
+    }
+
+    await publishTaskEvent(taskId, 'assistant.message.started', basePayload)
+
+    for (const [deltaIndex, content] of chunks.entries()) {
+      await publishTaskEvent(taskId, 'assistant.message.delta', {
+        ...basePayload,
+        content,
+        deltaIndex,
+      })
+    }
+
+    await publishTaskEvent(taskId, 'assistant.message.completed', basePayload)
   }
 
   function logAgentDispatchStarted(entry) {
@@ -925,26 +1309,153 @@ export function createWorkflowRunner({
       return
     }
 
-    const latestPlan = taskRecord.plannerAttempts.at(-1) ?? null
-    const latestPlanEval = taskRecord.evaluationAttempts.at(-1) ?? null
-    await taskStore.writeRunArtifact(taskId, 'input', {
-      taskId: taskRecord.taskId,
-      requestId: taskRecord.requestId,
-      query: taskRecord.query,
-      createdAt: taskRecord.createdAt,
+    const writes = [
+      taskStore.writeRunArtifact(taskId, 'score', buildRunScore(taskRecord)),
+      taskStore.writeRunArtifact(taskId, 'agent-log', buildCompactAgentLog(taskRecord)),
+    ]
+
+    await Promise.all(writes)
+  }
+
+  async function markDataReadyForReport(state, finalStatus) {
+    if (!Array.isArray(state.items) || state.items.length === 0) {
+      return null
+    }
+
+    const dataReadyAt = new Date().toISOString()
+
+    await taskStore.updateTask(state.taskId, (taskRecord) => {
+      taskRecord.dataReadyAt = taskRecord.dataReadyAt ?? dataReadyAt
+      taskRecord.reportStatus = 'compiling'
+      taskRecord.lastEventAt = dataReadyAt
+      return taskRecord
     })
 
-    if (latestPlan) {
-      await taskStore.writeRunArtifact(taskId, 'plan', latestPlan)
+    await publishTaskEvent(state.taskId, 'task.data_ready', {
+      taskId: state.taskId,
+      finalStatus,
+      itemCount: Array.isArray(state.itemIndex) ? state.itemIndex.length : state.items.length,
+      errorCount: Array.isArray(state.errors) ? state.errors.length : 0,
+      reportStatus: 'compiling',
+      dataReadyAt,
+    })
+
+    return dataReadyAt
+  }
+
+  async function publishCommandStarted(taskId, command) {
+    const toolCall = summarizeToolCallStart(command)
+
+    await publishTaskEvent(taskId, 'tool.call.started', toolCall)
+    await publishTaskEvent(taskId, 'tool.call.delta', {
+      toolCallId: toolCall.toolCallId,
+      commandId: toolCall.commandId,
+      content: toolCall.inputSummary,
+    })
+    await publishTaskEvent(taskId, 'command.started', summarizeCommand(command))
+
+    return toolCall.toolCallId
+  }
+
+  async function publishToolOutputDelta(taskId, command, toolCallId, stream, content) {
+    if (!content) {
+      return
     }
 
-    if (latestPlanEval) {
-      await taskStore.writeRunArtifact(taskId, 'plan-eval', latestPlanEval)
+    await publishTaskEvent(taskId, 'tool.output.delta', {
+      toolCallId,
+      commandId: command.commandId ?? null,
+      name: command.sourceKey || command.source || command.phase || 'tool',
+      stream,
+      content: String(content).slice(0, 4000),
+    })
+  }
+
+  async function executeCommandWithEvents(state, command) {
+    const startedAt = Date.now()
+    const toolCallId = await publishCommandStarted(state.taskId, command)
+    let result
+
+    try {
+      result = await commandExecutor.execute(command, {
+        onStdout: (content) =>
+          publishToolOutputDelta(state.taskId, command, toolCallId, 'stdout', content),
+        onStderr: (content) =>
+          publishToolOutputDelta(state.taskId, command, toolCallId, 'stderr', content),
+      })
+    } catch (error) {
+      result = commandExecutionErrorResult(error, startedAt)
     }
 
-    await taskStore.writeRunArtifact(taskId, 'trace', taskRecord.traceEvents ?? [])
-    await taskStore.writeRunArtifact(taskId, 'score', buildRunScore(taskRecord))
-    await taskStore.writeRunArtifact(taskId, 'report', renderRunReport(taskRecord), 'text')
+    const commandRun = {
+      ...command,
+      ...result,
+      status: result.exitCode === 0 ? 'succeeded' : 'failed',
+    }
+    const commandSummary = summarizeCommandRun(commandRun)
+
+    await publishTaskEvent(
+      state.taskId,
+      commandRun.status === 'failed' ? 'tool.call.failed' : 'tool.call.completed',
+      summarizeToolCallEnd(commandSummary)
+    )
+    await publishTaskEvent(state.taskId, 'command.completed', commandSummary)
+
+    return { commandRun, commandSummary }
+  }
+
+  function commandSourceFailureKey(command) {
+    return `${command?.phase ?? 'unknown'}:${command?.sourceKey ?? command?.source ?? 'unknown'}`
+  }
+
+  function createSkippedCommandRun(command, reason) {
+    return {
+      ...command,
+      durationMs: 0,
+      exitCode: null,
+      stdout: '',
+      stderr: reason,
+      status: 'skipped',
+      skipped: true,
+      skipReason: reason,
+    }
+  }
+
+  function updateSourceFailureStreak(failureStreaks, commandRun) {
+    const key = commandSourceFailureKey(commandRun)
+
+    if (commandRun.status === 'failed') {
+      failureStreaks.set(key, (failureStreaks.get(key) ?? 0) + 1)
+      return
+    }
+
+    if (commandRun.status === 'succeeded') {
+      failureStreaks.set(key, 0)
+    }
+  }
+
+  async function executeCommandWithSourceFailurePolicy(state, command, failureStreaks) {
+    const threshold = Number.isInteger(sourceFailureThreshold) && sourceFailureThreshold > 0
+      ? sourceFailureThreshold
+      : Infinity
+    const key = commandSourceFailureKey(command)
+    const failureCount = failureStreaks.get(key) ?? 0
+
+    if (failureCount >= threshold) {
+      const reason = `Skipped after ${failureCount} consecutive ${key} failures`
+      const commandRun = createSkippedCommandRun(command, reason)
+      const commandSummary = summarizeCommandRun(commandRun)
+
+      await publishTaskEvent(state.taskId, 'command.started', summarizeCommand(command))
+      await publishTaskEvent(state.taskId, 'command.completed', commandSummary)
+
+      return { commandRun, commandSummary }
+    }
+
+    const result = await executeCommandWithEvents(state, command)
+
+    updateSourceFailureStreak(failureStreaks, result.commandRun)
+    return result
   }
 
   async function plannerNode(state) {
@@ -1241,10 +1752,14 @@ export function createWorkflowRunner({
       phase: 'discovering',
       status: 'discovering',
     })
-    const commands = sourceCatalog.buildDiscoveryCommands(state.activePlan).map((command) => ({
+    const commands = dedupeCommands(
+      sourceCatalog.buildDiscoveryCommands(state.activePlan).map((command) => ({
+        ...command,
+        phase: 'discovery',
+      }))
+    ).map((command) => ({
       ...command,
       commandId: createCommandId('discovery'),
-      phase: 'discovery',
       status: 'queued',
       attempt: 1,
     }))
@@ -1292,18 +1807,16 @@ export function createWorkflowRunner({
       status: 'discovering',
     })
     const errors = [...state.errors]
+    const sourceFailureStreaks = new Map()
     const commandRuns = await runWithConcurrency(
       state.discoveryCommands,
       discoveryConcurrency,
       async (command) => {
-        await publishTaskEvent(state.taskId, 'command.started', summarizeCommand(command))
-        const result = await commandExecutor.execute(command)
-        const commandRun = {
-          ...command,
-          ...result,
-          status: result.exitCode === 0 ? 'succeeded' : 'failed',
-        }
-        const commandSummary = summarizeCommandRun(commandRun)
+        const { commandRun, commandSummary } = await executeCommandWithSourceFailurePolicy(
+          state,
+          command,
+          sourceFailureStreaks
+        )
 
         logWorkflowDebugInfo({
           message: 'workflow_command_completed',
@@ -1311,7 +1824,6 @@ export function createWorkflowRunner({
           requestId: state.requestId,
           ...commandSummary,
         })
-        await publishTaskEvent(state.taskId, 'command.completed', commandSummary)
         return commandRun
       }
     )
@@ -1330,7 +1842,7 @@ export function createWorkflowRunner({
             })
           )
         }
-      } else {
+      } else if (commandRun.status !== 'skipped') {
         errors.push(
           createErrorEntry({
             command: commandRun,
@@ -1393,10 +1905,14 @@ export function createWorkflowRunner({
       phase: 'hydrating',
       status: 'hydrating',
     })
-    const commands = sourceCatalog.buildDetailCommands(state.discoveryCandidates).map((command) => ({
+    const commands = dedupeCommands(
+      sourceCatalog.buildDetailCommands(state.discoveryCandidates).map((command) => ({
+        ...command,
+        phase: 'detail',
+      }))
+    ).map((command) => ({
       ...command,
       commandId: createCommandId('detail'),
-      phase: 'detail',
       status: 'queued',
       attempt: 1,
     }))
@@ -1447,13 +1963,16 @@ export function createWorkflowRunner({
     const acceptedItems = Array.isArray(state.items) ? [...state.items] : []
     const currentRoundAcceptedItems = []
     const rejectedItems = Array.isArray(state.rejectedItems) ? [...state.rejectedItems] : []
-    const seenUrls = new Set(acceptedItems.map((item) => item?.url).filter(Boolean))
+    const seenUrls = new Set(
+      acceptedItems.map((item) => normalizeDedupeUrl(item?.url)).filter(Boolean)
+    )
     const detailAttempt = state.resultValidationAttempts.length + 1
     const plannerAttempt = state.plannerAttempts.length
     const candidatesById = new Map()
     const expectedDetailCountByCandidateId = new Map()
     const completedDetailRunsByCandidateId = new Map()
     const processedCandidateIds = new Set()
+    const sourceFailureStreaks = new Map()
     let detailSideEffectQueue = Promise.resolve()
     let completedDetailRunCount = 0
 
@@ -1476,18 +1995,6 @@ export function createWorkflowRunner({
         command.candidateId,
         (expectedDetailCountByCandidateId.get(command.candidateId) ?? 0) + 1
       )
-    }
-
-    async function updateDetailProgress() {
-      await taskStore.updateTask(state.taskId, (taskRecord) => {
-        taskRecord.itemIndex = mergeItemIndex(acceptedItems)
-        taskRecord.progress = {
-          ...taskRecord.progress,
-          detailDone: completedDetailRunCount,
-          itemCount: acceptedItems.length,
-        }
-        return taskRecord
-      })
     }
 
     function enqueueDetailSideEffect(runSideEffect) {
@@ -1528,25 +2035,35 @@ export function createWorkflowRunner({
         })
 
         if (qualityDecision.accepted) {
-          removeRejectedEntriesForAcceptedItem(rejectedItems, item)
-          acceptedItems.push(item)
-          currentRoundAcceptedItems.push(item)
+          const qualityFlags = Array.isArray(qualityDecision.qualityFlags)
+            ? qualityDecision.qualityFlags
+            : []
+          const acceptedItem =
+            qualityFlags.length > 0
+              ? {
+                  ...item,
+                  qualityFlags,
+                }
+              : item
+
+          removeRejectedEntriesForAcceptedItem(rejectedItems, acceptedItem)
+          acceptedItems.push(acceptedItem)
+          currentRoundAcceptedItems.push(acceptedItem)
 
           if (qualityDecision.url) {
-            seenUrls.add(qualityDecision.url)
+            seenUrls.add(normalizeDedupeUrl(qualityDecision.url))
           }
 
-          await taskStore.writeItems(state.taskId, [item])
-          await updateDetailProgress()
           await publishTaskEvent(state.taskId, 'item.accepted', {
-            itemId: item.itemId ?? null,
-            source: item.source ?? null,
-            sourceKey: item.sourceKey ?? null,
-            title: item.title ?? null,
-            url: item.url ?? null,
-            contentType: item.contentType ?? null,
-            detailStatus: item.detailStatus ?? null,
+            itemId: acceptedItem.itemId ?? null,
+            source: acceptedItem.source ?? null,
+            sourceKey: acceptedItem.sourceKey ?? null,
+            title: acceptedItem.title ?? null,
+            url: acceptedItem.url ?? null,
+            contentType: acceptedItem.contentType ?? null,
+            detailStatus: acceptedItem.detailStatus ?? null,
             score: qualityDecision.score ?? null,
+            qualityFlags,
             matchedKeywords: Array.isArray(qualityDecision.matchedKeywords)
               ? qualityDecision.matchedKeywords
               : [],
@@ -1563,6 +2080,9 @@ export function createWorkflowRunner({
           contentType: item.contentType ?? null,
           detailStatus: item.detailStatus ?? null,
           reasons: Array.isArray(qualityDecision.reasons) ? qualityDecision.reasons : [],
+          qualityFlags: Array.isArray(qualityDecision.qualityFlags)
+            ? qualityDecision.qualityFlags
+            : [],
           score: qualityDecision.score ?? null,
           matchedKeywords: Array.isArray(qualityDecision.matchedKeywords)
             ? qualityDecision.matchedKeywords
@@ -1580,14 +2100,11 @@ export function createWorkflowRunner({
       state.detailCommands,
       detailConcurrency,
       async (command) => {
-        await publishTaskEvent(state.taskId, 'command.started', summarizeCommand(command))
-        const result = await commandExecutor.execute(command)
-        const commandRun = {
-          ...command,
-          ...result,
-          status: result.exitCode === 0 ? 'succeeded' : 'failed',
-        }
-        const commandSummary = summarizeCommandRun(commandRun)
+        const { commandRun, commandSummary } = await executeCommandWithSourceFailurePolicy(
+          state,
+          command,
+          sourceFailureStreaks
+        )
 
         logWorkflowDebugInfo({
           message: 'workflow_command_completed',
@@ -1595,7 +2112,6 @@ export function createWorkflowRunner({
           requestId: state.requestId,
           ...commandSummary,
         })
-        await publishTaskEvent(state.taskId, 'command.completed', commandSummary)
         return commandRun
       },
       async (commandRun) => {
@@ -1608,8 +2124,6 @@ export function createWorkflowRunner({
             completedDetailRunsByCandidateId.set(commandRun.candidateId, candidateDetailRuns)
             await processCompletedCandidate(commandRun.candidateId)
           }
-
-          await updateDetailProgress()
         })
       }
     )
@@ -1628,7 +2142,7 @@ export function createWorkflowRunner({
     const persistedDetailRuns = filterCommandRunsByIds(detailRuns, retainedDetailCommandIds)
 
     for (const detailRun of detailRuns) {
-      if (detailRun.status !== 'succeeded') {
+      if (detailRun.status !== 'succeeded' && detailRun.status !== 'skipped') {
         errors.push(
           createErrorEntry({
             command: detailRun,
@@ -1639,8 +2153,14 @@ export function createWorkflowRunner({
       }
     }
 
-    await taskStore.writePhaseCommands(state.taskId, 'discovery', persistedDiscoveryRuns)
-    await taskStore.writePhaseCommands(state.taskId, 'detail', persistedDetailRuns)
+    if (currentRoundAcceptedItems.length > 0) {
+      await taskStore.writeItems(state.taskId, currentRoundAcceptedItems)
+    }
+
+    await Promise.all([
+      taskStore.writePhaseCommands(state.taskId, 'discovery', persistedDiscoveryRuns),
+      taskStore.writePhaseCommands(state.taskId, 'detail', persistedDetailRuns),
+    ])
 
     if (typeof taskStore.writeRejectedItems === 'function') {
       await taskStore.writeRejectedItems(state.taskId, rejectedItems)
@@ -1770,6 +2290,14 @@ export function createWorkflowRunner({
           errorCode: error.code,
         }
 
+        await publishAssistantMessage(state.taskId, {
+          messageId: createAssistantMessageId('result_validator', state.taskId, attempt),
+          phase: 'resultValidator',
+          title: '结果校验输出',
+          text: buildResultValidatorTranscriptText(timeoutAttempt, validationSummary),
+          preserveLegacy: true,
+        })
+
         await markNodeFinished(state.taskId, {
           node: 'resultValidator',
           attempt,
@@ -1856,6 +2384,14 @@ export function createWorkflowRunner({
             sourceAdvice: validation.retrySourceAdvice,
           }
 
+    await publishAssistantMessage(state.taskId, {
+      messageId: createAssistantMessageId('result_validator', state.taskId, attempt),
+      phase: 'resultValidator',
+      title: '结果校验输出',
+      text: buildResultValidatorTranscriptText(validation, validationSummary),
+      preserveLegacy: true,
+    })
+
     await markNodeFinished(state.taskId, {
       node: 'resultValidator',
       attempt,
@@ -1911,6 +2447,7 @@ export function createWorkflowRunner({
       node: 'compileWiki',
       itemCount: state.items.length,
     })
+    await markDataReadyForReport(state, finalStatus)
     await markNodeStarted(state.taskId, {
       node: 'compileWiki',
       phase: 'compiling_wiki',
@@ -1928,6 +2465,7 @@ export function createWorkflowRunner({
         summary: wikiSummary,
         mutate(taskRecord, finishedAt) {
           taskRecord.finishedAt = finishedAt
+          taskRecord.reportStatus = 'failed'
         },
       })
       await publishTaskEvent(state.taskId, 'wiki.completed', wikiSummary)
@@ -1970,6 +2508,7 @@ export function createWorkflowRunner({
         summary: wikiSummary,
         mutate(taskRecord, finishedAt) {
           taskRecord.finishedAt = finishedAt
+          taskRecord.reportStatus = 'completed'
         },
       })
       await publishTaskEvent(state.taskId, 'wiki.completed', wikiSummary)
@@ -2010,6 +2549,7 @@ export function createWorkflowRunner({
         mutate(taskRecord, finishedAt) {
           taskRecord.finishedAt = finishedAt
           taskRecord.errors = errors
+          taskRecord.reportStatus = 'failed'
         },
       })
 
@@ -2072,6 +2612,7 @@ export function createWorkflowRunner({
       mutate(taskRecord, finishedAt) {
         taskRecord.finishedAt = finishedAt
         taskRecord.errors = errors
+        taskRecord.reportStatus = 'failed'
       },
     })
 
@@ -2188,7 +2729,7 @@ export function createWorkflowRunner({
     })
 
     try {
-      const result = await graph.invoke({
+      const graphInput = {
         taskId: taskRecord.taskId,
         requestId: taskRecord.requestId ?? null,
         query: taskRecord.query,
@@ -2208,13 +2749,71 @@ export function createWorkflowRunner({
         itemIndex: taskRecord.itemIndex,
         traceEvents: taskRecord.traceEvents,
         errors: taskRecord.errors,
+      }
+      let result = null
+      const streamedMessages = new Map()
+      const stream = await graph.stream(graphInput, {
+        streamMode: ['messages', 'values'],
       })
 
+      for await (const chunk of stream) {
+        const { mode, value } = normalizeGraphStreamChunk(chunk)
+
+        if (mode === 'values') {
+          result = value
+          continue
+        }
+
+        if (mode !== 'messages' || !Array.isArray(value)) {
+          continue
+        }
+
+        const [messageChunk, metadata = {}] = value
+        const content = getMessageChunkText(messageChunk)
+
+        if (!content) {
+          continue
+        }
+
+        const node = metadata.langgraph_node || metadata.node || 'model'
+        const messageId = `llm_${metadata.run_id || node}`.replace(/[^a-zA-Z0-9_-]+/g, '_')
+        const existingMessage = streamedMessages.get(messageId)
+        const messageInfo = existingMessage ?? {
+          messageId,
+          phase: node,
+          title: `模型输出：${node}`,
+        }
+
+        if (!existingMessage) {
+          streamedMessages.set(messageId, messageInfo)
+          await publishTaskEvent(taskRecord.taskId, 'assistant.message.started', messageInfo)
+        }
+
+        await publishTaskEvent(taskRecord.taskId, 'assistant.message.delta', {
+          ...messageInfo,
+          content,
+        })
+      }
+
+      for (const messageInfo of streamedMessages.values()) {
+        await publishTaskEvent(taskRecord.taskId, 'assistant.message.completed', messageInfo)
+      }
+
+      if (!result) {
+        throw new Error('WORKFLOW_STREAM_RESULT_MISSING')
+      }
+
       await syncRunArtifacts(taskRecord.taskId)
+      const finalAnswer = typeof taskStore.getFinalAnswer === 'function'
+        ? await taskStore.getFinalAnswer(taskRecord.taskId)
+        : null
+
       await publishTaskEvent(taskRecord.taskId, result.finalStatus === 'failed' ? 'task.failed' : 'task.completed', {
+        taskId: taskRecord.taskId,
         finalStatus: result.finalStatus ?? null,
         itemCount: Array.isArray(result.itemIndex) ? result.itemIndex.length : 0,
         errorCount: Array.isArray(result.errors) ? result.errors.length : 0,
+        finalAnswer,
       })
 
       logWorkflowDebugInfo({
@@ -2248,6 +2847,7 @@ export function createWorkflowRunner({
 
         nextTaskRecord.status = 'failed'
         nextTaskRecord.finishedAt = failedAt
+        nextTaskRecord.reportStatus = 'failed'
         nextTaskRecord.progress = {
           ...nextTaskRecord.progress,
           phase: 'failed',
@@ -2269,8 +2869,16 @@ export function createWorkflowRunner({
       })
 
       await syncRunArtifacts(taskRecord.taskId)
+      const finalAnswer = typeof taskStore.getFinalAnswer === 'function'
+        ? await taskStore.getFinalAnswer(taskRecord.taskId)
+        : null
+
       await publishTaskEvent(taskRecord.taskId, 'task.failed', {
+        taskId: taskRecord.taskId,
         finalStatus: 'failed',
+        itemCount: finalAnswer?.metrics?.itemCount ?? 0,
+        errorCount: finalAnswer?.metrics?.errorCount ?? 1,
+        finalAnswer,
         code: error?.code ?? 'WORKFLOW_RUN_FAILED',
         errorMessage: error?.message ?? 'Workflow execution failed',
         finishedAt: failedAt,

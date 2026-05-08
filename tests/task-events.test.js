@@ -52,6 +52,31 @@ test('task events are sequenced and persisted per task', async () => {
   })
 })
 
+test('task events can be listed after a sequence cursor', async () => {
+  await withTempDir(async (dataDir) => {
+    const hub = createTaskEventHub({
+      dataDir,
+      now: () => '2026-04-30T10:02:00.000Z',
+      generateEventId: () => 'evt_cursor',
+    })
+
+    await hub.publish('task_demo_cursor', 'node.started', { node: 'planner' })
+    const secondEvent = await hub.publish('task_demo_cursor', 'command.started', {
+      commandId: 'cmd_001',
+    })
+    const thirdEvent = await hub.publish('task_demo_cursor', 'command.completed', {
+      commandId: 'cmd_001',
+      status: 'succeeded',
+    })
+
+    expect(await hub.listEvents('task_demo_cursor', { afterSequence: 1 })).toEqual([
+      secondEvent,
+      thirdEvent,
+    ])
+    expect(await hub.listEvents('task_demo_cursor', { afterSequence: 2 })).toEqual([thirdEvent])
+  })
+})
+
 test('task event subscribers receive only matching task events until unsubscribed', async () => {
   await withTempDir(async (dataDir) => {
     const hub = createTaskEventHub({

@@ -27,6 +27,10 @@ function unique(values) {
   return [...new Set(values.filter(Boolean))]
 }
 
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 function listAvailableSources(sourceCatalog) {
   return sourceCatalog?.listDiscoverySources?.() ?? []
 }
@@ -46,14 +50,73 @@ function collectAspectSourceKeys(aspect, availableSourceKeys) {
   return unique(sourceKeys)
 }
 
-function extractAdvisedSourceKeys({ feedback, aspectId, availableSourceKeys }) {
+function normalizeToken(value) {
+  return String(value ?? '').trim().toLowerCase()
+}
+
+function asciiTokenMatches(text, token) {
+  return new RegExp(`(^|[^a-z0-9_.-])${escapeRegExp(token)}s?([^a-z0-9_.-]|$)`).test(text)
+}
+
+function textMentionsToken(text, token) {
+  if (!token) {
+    return false
+  }
+
+  return /^[a-z0-9-]+$/.test(token) ? asciiTokenMatches(text, token) : text.includes(token)
+}
+
+function collectAspectTokens(aspect) {
+  return unique([
+    normalizeToken(aspect?.id),
+    normalizeToken(aspect?.label),
+    ...(Array.isArray(aspect?.contentTypes) ? aspect.contentTypes.map(normalizeToken) : []),
+  ])
+}
+
+function explicitDimensionAdviceTargetsAspect(text, aspect) {
+  if (!text.includes('维度') && !text.includes('dimension')) {
+    return null
+  }
+
+  return collectAspectTokens(aspect).some(
+    (token) =>
+      text.includes(`${token} 维度`) ||
+      text.includes(`${token}维度`) ||
+      text.includes(`${token} dimension`)
+  )
+}
+
+function sourceAdviceTargetsAspect(entry, aspect, aspects) {
+  const text = normalizeToken(entry)
+  const explicitMatch = explicitDimensionAdviceTargetsAspect(text, aspect)
+
+  if (explicitMatch !== null) {
+    return explicitMatch
+  }
+
+  const aspectTokens = collectAspectTokens(aspect)
+
+  if (aspectTokens.some((token) => textMentionsToken(text, token))) {
+    return true
+  }
+
+  const mentionsAnotherAspect = aspects.some((candidate) =>
+    collectAspectTokens(candidate).some((token) => textMentionsToken(text, token))
+  )
+
+  return !mentionsAnotherAspect
+}
+
+function extractAdvisedSourceKeys({ feedback, aspect, aspects, availableSourceKeys }) {
   const retryTargets = Array.isArray(feedback?.retryTargets) ? feedback.retryTargets : []
   const matchingTargets = retryTargets.filter(
-    (target) => target?.type === 'source' && (!target.aspectId || target.aspectId === aspectId)
+    (target) => target?.type === 'source' && (!target.aspectId || target.aspectId === aspect?.id)
   )
+  const sourceAdvice = Array.isArray(feedback?.sourceAdvice) ? feedback.sourceAdvice : []
   const adviceEntries = [
     ...matchingTargets.flatMap((target) => target.advice ?? []),
-    ...(Array.isArray(feedback?.sourceAdvice) ? feedback.sourceAdvice : []),
+    ...sourceAdvice.filter((entry) => sourceAdviceTargetsAspect(entry, aspect, aspects)),
   ].map((entry) => String(entry ?? ''))
 
   return unique(
@@ -72,7 +135,8 @@ export function routeSourcesForIntentPlan({ intentPlan, sourceCatalog, feedback 
     aspectRoutes: aspects.map((aspect) => {
       const advisedSourceKeys = extractAdvisedSourceKeys({
         feedback,
-        aspectId: aspect.id,
+        aspect,
+        aspects,
         availableSourceKeys,
       })
       const defaultSourceKeys = collectAspectSourceKeys(aspect, availableSourceKeys)

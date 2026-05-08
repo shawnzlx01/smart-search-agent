@@ -62,19 +62,77 @@ function mergeMarkdownIntoJsonOutput(stdout, markdown) {
   }
 }
 
+function formatExecutionError(error) {
+  return error?.message ?? 'Command execution failed'
+}
+
+async function readStream(stream, onChunk) {
+  if (!stream) {
+    return ''
+  }
+
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let output = ''
+
+  while (true) {
+    const { done, value } = await reader.read()
+
+    if (done) {
+      break
+    }
+
+    const chunk = decoder.decode(value, { stream: true })
+
+    output += chunk
+
+    if (chunk && typeof onChunk === 'function') {
+      await onChunk(chunk)
+    }
+  }
+
+  const tail = decoder.decode()
+
+  if (tail) {
+    output += tail
+
+    if (typeof onChunk === 'function') {
+      await onChunk(tail)
+    }
+  }
+
+  return output
+}
+
 export function createCommandExecutor({
   timeoutMs = 45000,
 } = {}) {
-  async function execute(command) {
+  async function execute(command, stream = {}) {
     const startedAt = Date.now()
     const outputDir = command.captureSavedMarkdown
       ? await mkdtemp(join(tmpdir(), 'smart-search-web-read-'))
       : null
     const argv = outputDir ? appendOutputDir(command.argv, outputDir) : command.argv
-    const child = Bun.spawn(argv, {
-      stdout: 'pipe',
-      stderr: 'pipe',
-    })
+    let child
+
+    try {
+      child = Bun.spawn(argv, {
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+    } catch (error) {
+      if (outputDir) {
+        await rm(outputDir, { recursive: true, force: true })
+      }
+
+      return {
+        durationMs: Date.now() - startedAt,
+        exitCode: 127,
+        stdout: '',
+        stderr: formatExecutionError(error),
+      }
+    }
+
     let didTimeout = false
     const timer = setTimeout(() => {
       didTimeout = true
@@ -82,8 +140,8 @@ export function createCommandExecutor({
     }, command.timeoutMs ?? timeoutMs)
     const [exitCode, commandStdout, stderr] = await Promise.all([
       child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
+      readStream(child.stdout, stream.onStdout),
+      readStream(child.stderr, stream.onStderr),
     ])
 
     clearTimeout(timer)

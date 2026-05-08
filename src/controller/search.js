@@ -1,4 +1,14 @@
 export function createSearchController({ searchService }) {
+  function parseLimit(value) {
+    const limit = Number.parseInt(value ?? '', 10)
+
+    if (!Number.isInteger(limit) || limit <= 0) {
+      return 5
+    }
+
+    return Math.min(limit, 20)
+  }
+
   async function createTask(context) {
     const requestId = context.get('requestId') ?? null
     const body = await context.req.json().catch(() => null)
@@ -39,6 +49,57 @@ export function createSearchController({ searchService }) {
     )
   }
 
+  async function listRecentTasks(context) {
+    const requestId = context.get('requestId') ?? null
+    const limit = parseLimit(context.req.query('limit'))
+    const tasks = await searchService.listRecentTasks({ limit })
+
+    return context.json(
+      {
+        tasks,
+        requestId,
+      },
+      200
+    )
+  }
+
+  async function getCommandDetail(context) {
+    const requestId = context.get('requestId') ?? null
+    const taskId = context.req.param('taskId')
+    const commandId = context.req.param('commandId')
+    const command = await searchService.getCommandDetail(taskId, commandId)
+
+    if (!command) {
+      return context.json({ code: 404, message: 'COMMAND_NOT_FOUND', requestId }, 404)
+    }
+
+    return context.json(
+      {
+        ...command,
+        requestId,
+      },
+      200
+    )
+  }
+
+  async function getFinalAnswer(context) {
+    const requestId = context.get('requestId') ?? null
+    const taskId = context.req.param('taskId')
+    const finalAnswer = await searchService.getFinalAnswer(taskId)
+
+    if (!finalAnswer) {
+      return context.json({ code: 404, message: 'TASK_NOT_FOUND', requestId }, 404)
+    }
+
+    return context.json(
+      {
+        ...finalAnswer,
+        requestId,
+      },
+      200
+    )
+  }
+
   async function getTaskDetail(context) {
     const requestId = context.get('requestId') ?? null
     const taskId = context.req.param('taskId')
@@ -59,7 +120,10 @@ export function createSearchController({ searchService }) {
 
   return {
     createTask,
+    getCommandDetail,
+    getFinalAnswer,
     getTask,
     getTaskDetail,
+    listRecentTasks,
   }
 }
