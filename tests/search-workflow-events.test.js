@@ -108,6 +108,7 @@ test('workflow publishes node, command, item, wiki, and task events', async () =
     const workflowRunner = createWorkflowRunner({
       taskStore,
       taskEvents,
+      wikiCompileEnabled: true,
       sourceCatalog: createDemoSourceCatalog(),
       planner: {
         async plan() {

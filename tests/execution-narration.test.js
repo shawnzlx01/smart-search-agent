@@ -407,3 +407,27 @@ test('narration reports accepted evidence and data-ready transitions as agent th
   expect(wikiView.message).toBe('报告已生成 4 个页面，我会整理最终回答和关键证据。')
   expect(wikiView.message).not.toMatch(/\u53ef\u8ffd\u6eaf|\u8ffd\u6eaf/)
 })
+
+test('narration reports skipped wiki compilation without saying the report is still running', () => {
+  const state = createExecutionNarrationState()
+
+  const view = applyNarrationEvent(state, {
+    type: 'task.data_ready',
+    payload: {
+      itemCount: 2,
+      errorCount: 0,
+      reportStatus: 'skipped',
+    },
+  })
+
+  expect(view.title).toBe('Agent 已抓取到可用资料')
+  expect(view.message).toBe('我已经保留 2 条可用证据，已跳过报告生成。')
+  expect(view.message).not.toContain('正在整理报告')
+  expect(view.currentAction).toBe('右侧数据面板可以先查看已抓取来源。')
+  expect(view.steps.at(-1)).toMatchObject({
+    kind: 'stage',
+    label: '资料可用',
+    status: 'completed',
+    detail: '有效证据 2 条',
+  })
+})

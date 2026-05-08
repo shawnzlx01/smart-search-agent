@@ -31,6 +31,14 @@ test('loadEnv exposes wiki subset controls with defaults and overrides', () => {
   expect(overriddenEnv.wikiSourceMaxChars).toBe(24000)
 })
 
+test('loadEnv keeps wiki compilation disabled unless explicitly enabled', () => {
+  expect(loadEnv({}).wikiCompileEnabled).toBe(false)
+  expect(loadEnv({ WIKI_COMPILE_ENABLED: 'false' }).wikiCompileEnabled).toBe(false)
+  expect(loadEnv({ WIKI_COMPILE_ENABLED: '1' }).wikiCompileEnabled).toBe(false)
+  expect(loadEnv({ WIKI_COMPILE_ENABLED: 'true' }).wikiCompileEnabled).toBe(true)
+  expect(loadEnv({ WIKI_COMPILE_ENABLED: ' TRUE ' }).wikiCompileEnabled).toBe(true)
+})
+
 test('loadEnv exposes workflow throughput controls with safe defaults and overrides', () => {
   const defaultEnv = loadEnv({})
   const overriddenEnv = loadEnv({

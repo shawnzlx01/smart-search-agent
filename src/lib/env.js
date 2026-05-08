@@ -78,6 +78,7 @@ export function loadEnv(env = process.env) {
     dataDir: env.DATA_DIR?.trim() || DEFAULT_DATA_DIR,
     publicBaseUrl: env.PUBLIC_BASE_URL?.trim() || buildDefaultPublicBaseUrl(host, port),
     workflowDebugLogs: parseBooleanFlag(env.WORKFLOW_DEBUG_LOGS),
+    wikiCompileEnabled: parseBooleanFlag(env.WIKI_COMPILE_ENABLED),
     wikiCompileTimeoutMs: parseTimeoutMs(env.WIKI_COMPILE_TIMEOUT_MS, DEFAULT_WIKI_COMPILE_TIMEOUT_MS),
     wikiCompileMaxItems: parseTimeoutMs(env.WIKI_COMPILE_MAX_ITEMS, DEFAULT_WIKI_COMPILE_MAX_ITEMS),
     wikiSourceMaxChars: parseTimeoutMs(env.WIKI_SOURCE_MAX_CHARS, DEFAULT_WIKI_SOURCE_MAX_CHARS),

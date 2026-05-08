@@ -3,7 +3,7 @@ import { access, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createTaskStore } from '../src/lib/task-store.js'
-import { createWorkflowRunner } from '../src/agents/workflow.js'
+import { createWorkflowRunner as createWorkflowRunnerImpl } from '../src/agents/workflow.js'
 import { createSourceCatalog } from '../src/lib/source-catalog.js'
 import { createTaskEventHub } from '../src/lib/task-events.js'
 
@@ -47,6 +47,13 @@ function createAcceptingResultValidator(overrides = {}) {
       }
     },
   }
+}
+
+function createWorkflowRunner(options) {
+  return createWorkflowRunnerImpl({
+    wikiCompileEnabled: true,
+    ...options,
+  })
 }
 
 test('workflow retries planning once and writes platform summary json and markdown files', async () => {
@@ -412,6 +419,108 @@ test('workflow retries planning once and writes platform summary json and markdo
         /^agent (planner|evaluator|resultValidator)#/.test(entry)
       )
     ).toBe(true)
+  })
+})
+
+test('workflow skips wiki compilation by default and completes with raw artifacts', async () => {
+  await withTempDir(async (dataDir) => {
+    let wikiCompilerCalled = false
+    const taskStore = createTaskStore({
+      dataDir,
+      publicBaseUrl: 'https://smart-search.local',
+      generateTaskId: () => 'task_skip_wiki_by_default',
+    })
+    const taskRecord = await taskStore.createTask({
+      query: 'AI Agent 行业资讯',
+      requestId: 'req_skip_wiki_by_default',
+    })
+    const workflowRunner = createWorkflowRunnerImpl({
+      taskStore,
+      sourceCatalog: createSourceCatalog(),
+      planner: {
+        async plan() {
+          return {
+            focusTopic: 'AI Agent',
+            keywords: ['AI Agent 文章'],
+            sourcePlans: [
+              {
+                sourceKey: '36kr.search',
+                keywords: ['AI Agent 文章'],
+                discoveryLimit: 1,
+              },
+            ],
+          }
+        },
+      },
+      evaluator: {
+        async evaluate() {
+          return {
+            isMatch: true,
+            score: 0.91,
+            problems: [],
+            keywordAdvice: [],
+            sourceAdvice: [],
+            retryReason: '',
+          }
+        },
+      },
+      resultValidator: createAcceptingResultValidator(),
+      commandExecutor: {
+        async execute(command) {
+          if (command.phase === 'discovery') {
+            return {
+              stdout: JSON.stringify([
+                {
+                  rank: 1,
+                  title: 'AI Agent 行业进入落地期',
+                  date: '2026-04-23',
+                  url: 'https://36kr.com/p/skip-wiki',
+                },
+              ]),
+              stderr: '',
+              exitCode: 0,
+            }
+          }
+
+          return {
+            stdout: JSON.stringify([
+              { field: 'title', value: 'AI Agent 行业进入落地期' },
+              { field: 'url', value: 'https://36kr.com/p/skip-wiki' },
+              { field: 'body', value: 'AI Agent 行业资讯 文章 这是文章正文内容 '.repeat(5) },
+            ]),
+            stderr: '',
+            exitCode: 0,
+          }
+        },
+      },
+      wikiCompiler: {
+        async compile() {
+          wikiCompilerCalled = true
+          throw new Error('wiki compiler should be skipped')
+        },
+      },
+    })
+
+    await workflowRunner.runTask(taskRecord.taskId)
+
+    const nextTaskRecord = await taskStore.getTask(taskRecord.taskId)
+    const detail = await taskStore.getTaskDetail(taskRecord.taskId)
+    const taskDir = join(dataDir, 'tasks', taskRecord.taskId)
+
+    expect(wikiCompilerCalled).toBe(false)
+    expect(nextTaskRecord.status).toBe('completed')
+    expect(nextTaskRecord.reportStatus).toBe('skipped')
+    expect(nextTaskRecord.nodeHistory.map((entry) => entry.node)).toContain('finalizeTask')
+    expect(nextTaskRecord.nodeHistory.map((entry) => entry.node)).not.toContain('compileWiki')
+    expect(detail.reportStatus).toBe('skipped')
+    expect(detail.wiki).toEqual({
+      indexUrl: null,
+      overviewUrl: null,
+      pageCount: 0,
+      pages: [],
+    })
+    expect(await exists(join(taskDir, '36kr', 'AI Agent 行业进入落地期.md'))).toBe(true)
+    expect(await exists(join(taskDir, 'wiki', 'manifest.json'))).toBe(false)
   })
 })
 

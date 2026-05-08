@@ -47,6 +47,7 @@ const NODE_LABELS = {
   buildDetailCommands: '生成详情抓取命令',
   runDetail: '抓取详情内容',
   resultValidator: '校验结果质量',
+  finalizeTask: '完成任务归档',
   compileWiki: '生成调研报告',
   failTask: '归档失败原因',
 }
@@ -900,6 +901,12 @@ function buildNodeNarrative(payload) {
     return `报告生成完成，共产出 ${summary.pageCount ?? 0} 个 Wiki 页面。`
   }
 
+  if (payload.node === 'finalizeTask') {
+    return summary.reportStatus === 'skipped'
+      ? '报告生成已跳过，任务将直接使用已抓取资料收尾。'
+      : '任务资料已经归档，正在完成收尾。'
+  }
+
   return payload.errorMessage || payload.phase || payload.status || '步骤完成。'
 }
 
@@ -1461,8 +1468,12 @@ function applySnapshot(task) {
 
   const isFinished = ['completed', 'completed_with_errors', 'failed'].includes(task.status)
 
-  if (!isFinished && task.dataReadyAt && task.reportStatus === 'compiling') {
-    setConnectionStatus('资料可用，报告生成中', 'running')
+  if (!isFinished && task.dataReadyAt) {
+    if (task.reportStatus === 'compiling') {
+      setConnectionStatus('资料可用，报告生成中', 'running')
+    } else if (task.reportStatus === 'skipped') {
+      setConnectionStatus('资料可用，已跳过报告生成', 'running')
+    }
   }
 
   if (isFinished) {
@@ -1556,13 +1567,16 @@ function applyTaskEvent(event) {
   if (event.type === 'task.data_ready') {
     state.metrics.errorCount = payload.errorCount ?? state.metrics.errorCount
     state.metrics.itemCount = payload.itemCount ?? state.metrics.itemCount
-    setConnectionStatus('资料可用，报告生成中', 'running')
+    const reportSkipped = payload.reportStatus === 'skipped'
+    setConnectionStatus(reportSkipped ? '资料可用，已跳过报告生成' : '资料可用，报告生成中', 'running')
     addMessage(
       'assistant',
       createAssistantContent({
         kicker: '资料可用',
         title: '已抓取到可用资料',
-        body: `当前有效证据 ${state.metrics.itemCount} 条，Wiki 内容正在后台生成。右侧文章详情会先同步更新。`,
+        body: reportSkipped
+          ? `当前有效证据 ${state.metrics.itemCount} 条，已跳过报告生成。右侧文章详情会同步更新。`
+          : `当前有效证据 ${state.metrics.itemCount} 条，Wiki 内容正在后台生成。右侧文章详情会先同步更新。`,
         status: 'running',
       }),
       { compact: true }
@@ -1648,7 +1662,10 @@ function applyLegacySideEffects(event, payload) {
   if (event.type === 'task.data_ready') {
     state.metrics.errorCount = payload.errorCount ?? state.metrics.errorCount
     state.metrics.itemCount = payload.itemCount ?? state.metrics.itemCount
-    setConnectionStatus('资料可用，报告生成中', 'running')
+    setConnectionStatus(
+      payload.reportStatus === 'skipped' ? '资料可用，已跳过报告生成' : '资料可用，报告生成中',
+      'running'
+    )
     fetchTaskDetail()
     return
   }

@@ -36,6 +36,7 @@ export function createApp(config = loadEnv(), services = {}) {
       workflowDiscoveryConcurrency: normalizedConfig.workflowDiscoveryConcurrency,
       workflowDetailConcurrency: normalizedConfig.workflowDetailConcurrency,
       workflowSourceFailureThreshold: normalizedConfig.workflowSourceFailureThreshold,
+      wikiCompileEnabled: normalizedConfig.wikiCompileEnabled,
       wikiCompileTimeoutMs: normalizedConfig.wikiCompileTimeoutMs,
       wikiCompileMaxItems: normalizedConfig.wikiCompileMaxItems,
       wikiSourceMaxChars: normalizedConfig.wikiSourceMaxChars,

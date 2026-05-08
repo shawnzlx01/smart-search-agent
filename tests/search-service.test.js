@@ -86,6 +86,7 @@ test('createSearchService wires wiki compile timeout and selection config into c
     const searchService = createSearchService({
       taskStore,
       workflowDebugLogs: true,
+      wikiCompileEnabled: true,
       wikiCompileTimeoutMs: 900000,
       wikiCompileMaxItems: 12,
       wikiSourceMaxChars: 12000,
@@ -110,6 +111,7 @@ test('createSearchService wires wiki compile timeout and selection config into c
       expect.objectContaining({
         taskStore,
         wikiCompiler: expect.any(Object),
+        wikiCompileEnabled: true,
         wikiCompileMaxItems: 12,
       }),
     ])

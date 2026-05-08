@@ -1103,6 +1103,7 @@ export function createWorkflowRunner({
   wikiCompiler = createWikiCompiler(),
   itemQualityGate = evaluateItemQuality,
   buildEvidencePackage = buildResultEvidencePackage,
+  wikiCompileEnabled = false,
   wikiCompileMaxItems = DEFAULT_WIKI_COMPILE_MAX_ITEMS,
   targetItemCount = 100,
   discoveryConcurrency = 3,
@@ -1317,7 +1318,7 @@ export function createWorkflowRunner({
     await Promise.all(writes)
   }
 
-  async function markDataReadyForReport(state, finalStatus) {
+  async function markDataReadyForReport(state, finalStatus, reportStatus = 'compiling') {
     if (!Array.isArray(state.items) || state.items.length === 0) {
       return null
     }
@@ -1326,7 +1327,7 @@ export function createWorkflowRunner({
 
     await taskStore.updateTask(state.taskId, (taskRecord) => {
       taskRecord.dataReadyAt = taskRecord.dataReadyAt ?? dataReadyAt
-      taskRecord.reportStatus = 'compiling'
+      taskRecord.reportStatus = reportStatus
       taskRecord.lastEventAt = dataReadyAt
       return taskRecord
     })
@@ -1336,7 +1337,7 @@ export function createWorkflowRunner({
       finalStatus,
       itemCount: Array.isArray(state.itemIndex) ? state.itemIndex.length : state.items.length,
       errorCount: Array.isArray(state.errors) ? state.errors.length : 0,
-      reportStatus: 'compiling',
+      reportStatus,
       dataReadyAt,
     })
 
@@ -2284,8 +2285,9 @@ export function createWorkflowRunner({
           }),
         ]
         const nextValidationAttempts = [...state.resultValidationAttempts, timeoutAttempt]
+        const nextAction = wikiCompileEnabled ? 'compileWiki' : 'finalizeTask'
         const validationSummary = {
-          ...summarizeResultValidation(timeoutAttempt, 'compileWiki', state.retryCount),
+          ...summarizeResultValidation(timeoutAttempt, nextAction, state.retryCount),
           timedOut: true,
           errorCode: error.code,
         }
@@ -2355,13 +2357,14 @@ export function createWorkflowRunner({
     const nextRetryCount = shouldRetry ? state.retryCount + 1 : state.retryCount
     const retryBudgetExhausted = shouldRetry && nextRetryCount > state.maxRetryCount
     const shouldCompilePartialWiki = retryBudgetExhausted && hasAcceptedWorkflowItems(state)
+    const reportAction = wikiCompileEnabled ? 'compileWiki' : 'finalizeTask'
     const nextAction =
       validation.decision === 'accept'
-        ? 'compileWiki'
+        ? reportAction
         : shouldRetry && nextRetryCount <= state.maxRetryCount
           ? 'planner'
           : shouldCompilePartialWiki
-            ? 'compileWiki'
+            ? reportAction
             : 'failTask'
     const nextErrors = shouldCompilePartialWiki
       ? [...state.errors, buildResultValidationError(validation)]
@@ -2432,13 +2435,71 @@ export function createWorkflowRunner({
     }
   }
 
-  async function compileWikiNode(state) {
-    const finalStatus =
+  function resolveReportFinalStatus(state) {
+    return (
       state.finalStatus === 'failed'
         ? 'failed'
         : state.errors.length > 0
           ? 'completed_with_errors'
           : state.finalStatus
+    )
+  }
+
+  async function finalizeTaskNode(state) {
+    const finalStatus = resolveReportFinalStatus(state)
+
+    logWorkflowDebugInfo({
+      message: 'workflow_node_started',
+      taskId: state.taskId,
+      requestId: state.requestId,
+      node: 'finalizeTask',
+      itemCount: state.items.length,
+      reportStatus: 'skipped',
+    })
+    await markDataReadyForReport(state, finalStatus, 'skipped')
+    await markNodeStarted(state.taskId, {
+      node: 'finalizeTask',
+      phase: finalStatus,
+      status: finalStatus,
+    })
+
+    await markNodeFinished(state.taskId, {
+      node: 'finalizeTask',
+      status: 'completed',
+      phase: finalStatus,
+      taskStatus: finalStatus,
+      summary: {
+        finalStatus,
+        reportStatus: 'skipped',
+        itemCount: Array.isArray(state.itemIndex) ? state.itemIndex.length : state.items.length,
+        skippedReason: 'wiki_compile_disabled',
+      },
+      mutate(taskRecord, finishedAt) {
+        taskRecord.finishedAt = finishedAt
+        taskRecord.reportStatus = 'skipped'
+      },
+    })
+
+    logWorkflowDebugInfo({
+      message: 'workflow_node_completed',
+      taskId: state.taskId,
+      requestId: state.requestId,
+      node: 'finalizeTask',
+      output: {
+        finalStatus,
+        reportStatus: 'skipped',
+      },
+    })
+
+    return {
+      finalStatus,
+      errors: state.errors,
+      itemIndex: state.itemIndex,
+    }
+  }
+
+  async function compileWikiNode(state) {
+    const finalStatus = resolveReportFinalStatus(state)
 
     logWorkflowDebugInfo({
       message: 'workflow_node_started',
@@ -2661,9 +2722,10 @@ export function createWorkflowRunner({
 
   function routeAfterResultValidation(state) {
     const latestValidation = state.resultValidationAttempts.at(-1)
+    const reportNode = wikiCompileEnabled ? 'compileWiki' : 'finalizeTask'
 
     if (latestValidation?.decision === 'accept') {
-      return 'compileWiki'
+      return reportNode
     }
 
     if (latestValidation?.decision === 'retry') {
@@ -2672,7 +2734,7 @@ export function createWorkflowRunner({
       }
 
       if (hasAcceptedWorkflowItems(state)) {
-        return 'compileWiki'
+        return reportNode
       }
     }
 
@@ -2687,6 +2749,7 @@ export function createWorkflowRunner({
     .addNode('buildDetailCommands', buildDetailCommandsNode)
     .addNode('runDetail', runDetailNode)
     .addNode('resultValidator', resultValidatorNode)
+    .addNode('finalizeTask', finalizeTaskNode)
     .addNode('compileWiki', compileWikiNode)
     .addNode('failTask', failTaskNode)
     .addEdge(START, 'planner')
@@ -2702,9 +2765,11 @@ export function createWorkflowRunner({
     .addEdge('runDetail', 'resultValidator')
     .addConditionalEdges('resultValidator', routeAfterResultValidation, [
       'planner',
+      'finalizeTask',
       'compileWiki',
       'failTask',
     ])
+    .addEdge('finalizeTask', END)
     .addEdge('compileWiki', END)
     .addEdge('failTask', END)
     .compile()

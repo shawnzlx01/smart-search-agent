@@ -13,6 +13,7 @@ const NODE_LABELS = {
   buildDetailCommands: '生成详情抓取命令',
   runDetail: '执行详情抓取',
   resultValidator: '校验证据覆盖度',
+  finalizeTask: '完成任务归档',
   compileWiki: '生成调研报告',
   failTask: '归档失败原因',
 }
@@ -24,6 +25,7 @@ const PHASE_LABELS = {
   evaluating: '计划评估',
   validating: '结果校验',
   compiling: '报告生成',
+  skipped: '已跳过',
 }
 
 const COMMAND_STATUS_LABELS = {
@@ -561,18 +563,24 @@ export function applyNarrationEvent(state, event) {
   if (event?.type === 'task.data_ready') {
     const itemCount = payload.itemCount ?? 0
     const errorCount = payload.errorCount ?? 0
+    const reportSkipped = payload.reportStatus === 'skipped'
 
     state.status = 'running'
-    state.activePhase = 'compiling'
+    state.activePhase = reportSkipped ? 'skipped' : 'compiling'
     state.title = 'Agent 已抓取到可用资料'
-    state.message = `我已经保留 ${itemCount} 条可用证据，正在整理报告。`
+    state.message = reportSkipped
+      ? `我已经保留 ${itemCount} 条可用证据，已跳过报告生成。`
+      : `我已经保留 ${itemCount} 条可用证据，正在整理报告。`
     state.currentAction = '右侧数据面板可以先查看已抓取来源。'
     addStep(state, {
       id: 'task:data-ready',
       kind: 'stage',
       label: '资料可用',
       status: 'completed',
-      detail: `有效证据 ${itemCount} 条 · 错误/重试 ${errorCount} 个`,
+      detail: [
+        `有效证据 ${itemCount} 条`,
+        errorCount > 0 ? `错误/重试 ${errorCount} 个` : '',
+      ].filter(Boolean).join(' · '),
     })
     return createView(state)
   }

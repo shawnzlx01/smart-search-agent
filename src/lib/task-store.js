@@ -859,6 +859,10 @@ export function createTaskStore({
       return `任务未能完成：${taskRecord.query}。当前保留 ${itemCount} 条有效证据、${wikiPageCount} 个 Wiki 页面，并记录 ${errorCount} 个错误或重试。`
     }
 
+    if (taskRecord.reportStatus === 'skipped') {
+      return `已完成调研并保留原始资料：${taskRecord.query}。当前任务产出 ${itemCount} 条有效证据，报告生成已跳过，执行中记录 ${errorCount} 个错误或重试。`
+    }
+
     return `已完成调研并生成最终回答：${taskRecord.query}。当前任务产出 ${itemCount} 条有效证据、${wikiPageCount} 个 Wiki 页面，执行中记录 ${errorCount} 个错误或重试。`
   }
 
