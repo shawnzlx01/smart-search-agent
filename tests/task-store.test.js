@@ -59,7 +59,7 @@ test('task summary exposes focusTopic instead of track and intent', async () => 
   })
 })
 
-test('task summary and detail expose normalized status fields', async () => {
+test('task summary and detail expose public task fields', async () => {
   await withTempDir(async (dataDir) => {
     const taskStore = createTaskStore({
       dataDir,
@@ -96,25 +96,46 @@ test('task summary and detail expose normalized status fields', async () => {
       lastEventAt: task.createdAt,
       itemCount: 0,
       errorCount: 0,
-      timing: {
-        totalMs: null,
-        dataReadyMs: null,
-        wikiMs: null,
-        nodes: [],
-      },
-      items: [],
       platforms: [],
-      wiki: {
-        indexUrl: null,
-        overviewUrl: null,
-        pageCount: 0,
-        pages: [],
-      },
     })
   })
 })
 
-test('task detail exposes item index for the product workspace', async () => {
+test('task summary and detail map completed_with_errors to completed', async () => {
+  await withTempDir(async (dataDir) => {
+    const statuses = ['completed_with_errors', 'completed', 'failed']
+
+    for (const status of statuses) {
+      const taskStore = createTaskStore({
+        dataDir,
+        generateTaskId: () => `task_summary_status_${status}`,
+      })
+      const task = await taskStore.createTask({
+        query: `status ${status}`,
+        requestId: `req_${status}`,
+      })
+
+      await taskStore.updateTask(task.taskId, (taskRecord) => {
+        taskRecord.status = status
+        taskRecord.progress = {
+          ...taskRecord.progress,
+          phase: status,
+        }
+        return taskRecord
+      })
+
+      const summary = await taskStore.getTaskSummary(task.taskId)
+      const detail = await taskStore.getTaskDetail(task.taskId)
+      const expectedStatus = status === 'completed_with_errors' ? 'completed' : status
+
+      expect(summary.status).toBe(expectedStatus)
+      expect(detail.status).toBe(expectedStatus)
+      expect(detail.progress.phase).toBe(expectedStatus)
+    }
+  })
+})
+
+test('task detail hides item index entries from the public response', async () => {
   await withTempDir(async (dataDir) => {
     const taskStore = createTaskStore({
       dataDir,
@@ -142,22 +163,12 @@ test('task detail exposes item index for the product workspace', async () => {
 
     const detail = await taskStore.getTaskDetail(task.taskId)
 
-    expect(detail.items).toEqual([
-      {
-        itemId: 'item_001',
-        source: 'demo',
-        sourceKey: 'demo.article',
-        title: 'AI Agent 搜索产品更新',
-        url: 'https://example.com/agent-search',
-        detailStatus: 'fetched',
-        artifactName: null,
-        artifactUrl: null,
-      },
-    ])
+    expect(detail).not.toHaveProperty('items')
+    expect(detail.platforms).toEqual([])
   })
 })
 
-test('task detail maps item index entries to persisted article markdown by source url', async () => {
+test('task detail returns persisted article markdown through platforms only', async () => {
   await withTempDir(async (dataDir) => {
     const taskStore = createTaskStore({
       dataDir,
@@ -199,17 +210,19 @@ test('task detail maps item index entries to persisted article markdown by sourc
 
     const detail = await taskStore.getTaskDetail(task.taskId)
 
-    expect(detail.items).toEqual([
+    expect(detail).not.toHaveProperty('items')
+    expect(detail.platforms).toEqual([
       {
-        itemId: 'item_001',
-        source: 'demo',
-        sourceKey: 'demo.article',
-        title: 'AI/Agent: Demo?',
-        url: 'https://example.com/agent-search?utm=demo#section',
-        detailStatus: 'succeeded',
-        artifactName: 'AI Agent Demo.md',
-        artifactUrl:
-          'http://127.0.0.1:3000/data/tasks/task_demo_item_artifact_url/demo/AI%20Agent%20Demo.md',
+        platform: 'demo',
+        files: [
+          {
+            name: 'AI Agent Demo.md',
+            fileType: 'markdown',
+            phase: null,
+            url:
+              'http://127.0.0.1:3000/data/tasks/task_demo_item_artifact_url/demo/AI%20Agent%20Demo.md',
+          },
+        ],
       },
     ])
   })
@@ -288,6 +301,7 @@ test('task store writes platform phase summaries and deduplicated markdown files
     const detailJson = JSON.parse(await readFile(join(platformDir, 'detail.json'), 'utf8'))
     const firstMarkdown = await readFile(join(platformDir, 'AI Agent Demo.md'), 'utf8')
     const secondMarkdown = await readFile(join(platformDir, 'AI Agent Demo-2.md'), 'utf8')
+    const detail = await taskStore.getTaskDetail(task.taskId)
 
     expect(files).toEqual([
       'AI Agent Demo-2.md',
@@ -307,6 +321,27 @@ test('task store writes platform phase summaries and deduplicated markdown files
     ])
     expect(firstMarkdown).toContain('第一条字幕')
     expect(secondMarkdown).toContain('第二条简介')
+    expect(detail.platforms).toEqual([
+      {
+        platform: 'youtube',
+        files: [
+          {
+            name: 'AI Agent Demo-2.md',
+            fileType: 'markdown',
+            phase: null,
+            url:
+              'http://127.0.0.1:3000/data/tasks/task_demo_artifacts/youtube/AI%20Agent%20Demo-2.md',
+          },
+          {
+            name: 'AI Agent Demo.md',
+            fileType: 'markdown',
+            phase: null,
+            url:
+              'http://127.0.0.1:3000/data/tasks/task_demo_artifacts/youtube/AI%20Agent%20Demo.md',
+          },
+        ],
+      },
+    ])
   })
 })
 
@@ -555,7 +590,7 @@ test('task store truncates long English markdown filenames to 100 characters and
   })
 })
 
-test('task store writes wiki artifacts and exposes public wiki metadata', async () => {
+test('task store writes wiki artifacts without exposing wiki metadata in task detail', async () => {
   await withTempDir(async (dataDir) => {
     const taskStore = createTaskStore({
       dataDir,
@@ -641,28 +676,7 @@ test('task store writes wiki artifacts and exposes public wiki metadata', async 
         publicUrl: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/topics/ai-agent.md',
       }),
     ])
-    expect(detail.wiki).toEqual({
-      indexUrl: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/index.md',
-      overviewUrl: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/overview.md',
-      pageCount: 3,
-      pages: [
-        {
-          title: 'Index',
-          pageType: 'index',
-          url: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/index.md',
-        },
-        {
-          title: 'Overview',
-          pageType: 'overview',
-          url: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/overview.md',
-        },
-        {
-          title: 'AI Agent',
-          pageType: 'topic',
-          url: 'https://smart-search.local/data/tasks/task_demo_wiki/wiki/topics/ai-agent.md',
-        },
-      ],
-    })
+    expect(detail).not.toHaveProperty('wiki')
     expect(detail.platforms).toEqual([
       {
         platform: '36kr',
@@ -678,6 +692,8 @@ test('task store writes wiki artifacts and exposes public wiki metadata', async 
     ])
     expect(detail).not.toHaveProperty('raw')
     expect(detail).not.toHaveProperty('wikiCompileError')
+    expect(detail).not.toHaveProperty('timing')
+    expect(detail).not.toHaveProperty('items')
   })
 })
 
@@ -744,32 +760,12 @@ test('task detail omits run artifacts and validation internals', async () => {
       lastEventAt: task.createdAt,
       itemCount: 0,
       errorCount: 0,
-      timing: {
-        totalMs: null,
-        dataReadyMs: null,
-        wikiMs: null,
-        nodes: [
-          {
-            node: 'planner',
-            attempt: null,
-            status: 'completed',
-            durationMs: null,
-          },
-        ],
-      },
-      items: [],
       platforms: [],
-      wiki: {
-        indexUrl: null,
-        overviewUrl: null,
-        pageCount: 0,
-        pages: [],
-      },
     })
   })
 })
 
-test('task detail exposes data-ready and wiki timing fields', async () => {
+test('task detail exposes data-ready fields and hides timing fields', async () => {
   await withTempDir(async (dataDir) => {
     const taskStore = createTaskStore({
       dataDir,
@@ -809,25 +805,7 @@ test('task detail exposes data-ready and wiki timing fields', async () => {
     expect(summary.reportStatus).toBe('completed')
     expect(detail.dataReadyAt).toBe('2026-05-06T01:03:00.000Z')
     expect(detail.reportStatus).toBe('completed')
-    expect(detail.timing).toEqual({
-      totalMs: 330000,
-      dataReadyMs: 180000,
-      wikiMs: 150000,
-      nodes: [
-        {
-          node: 'runDetail',
-          attempt: null,
-          status: 'completed',
-          durationMs: 120000,
-        },
-        {
-          node: 'compileWiki',
-          attempt: null,
-          status: 'completed',
-          durationMs: 150000,
-        },
-      ],
-    })
+    expect(detail).not.toHaveProperty('timing')
   })
 })
 

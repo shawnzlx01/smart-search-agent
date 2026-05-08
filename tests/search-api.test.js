@@ -241,9 +241,9 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
 
       return {
         taskId,
-        status: 'completed_with_errors',
+        status: 'completed',
         progress: {
-          phase: 'completed_with_errors',
+          phase: 'completed',
           discoveryTotal: 1,
           discoveryDone: 1,
           detailTotal: 1,
@@ -254,23 +254,6 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
         lastEventAt: '2026-04-23T09:01:00.000Z',
         itemCount: 1,
         errorCount: 1,
-        wiki: {
-          indexUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
-          overviewUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/overview.md',
-          pageCount: 2,
-          pages: [
-            {
-              title: 'Index',
-              pageType: 'index',
-              url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
-            },
-            {
-              title: 'Overview',
-              pageType: 'overview',
-              url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/overview.md',
-            },
-          ],
-        },
         platforms: [
           {
             platform: '36kr',
@@ -298,9 +281,9 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
   expect(response.status).toBe(200)
   expect(body).toEqual({
     taskId: 'task_demo_001',
-    status: 'completed_with_errors',
+    status: 'completed',
     progress: {
-      phase: 'completed_with_errors',
+      phase: 'completed',
       discoveryTotal: 1,
       discoveryDone: 1,
       detailTotal: 1,
@@ -311,23 +294,6 @@ test('GET /api/search/:taskId/detail returns the current task detail', async () 
     lastEventAt: '2026-04-23T09:01:00.000Z',
     itemCount: 1,
     errorCount: 1,
-    wiki: {
-      indexUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
-      overviewUrl: 'https://smart-search.local/data/tasks/task_demo_001/wiki/overview.md',
-      pageCount: 2,
-      pages: [
-        {
-          title: 'Index',
-          pageType: 'index',
-          url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/index.md',
-        },
-        {
-          title: 'Overview',
-          pageType: 'overview',
-          url: 'https://smart-search.local/data/tasks/task_demo_001/wiki/overview.md',
-        },
-      ],
-    },
     platforms: [
       {
         platform: '36kr',

@@ -513,12 +513,7 @@ test('workflow skips wiki compilation by default and completes with raw artifact
     expect(nextTaskRecord.nodeHistory.map((entry) => entry.node)).toContain('finalizeTask')
     expect(nextTaskRecord.nodeHistory.map((entry) => entry.node)).not.toContain('compileWiki')
     expect(detail.reportStatus).toBe('skipped')
-    expect(detail.wiki).toEqual({
-      indexUrl: null,
-      overviewUrl: null,
-      pageCount: 0,
-      pages: [],
-    })
+    expect(detail).not.toHaveProperty('wiki')
     expect(await exists(join(taskDir, '36kr', 'AI Agent 行业进入落地期.md'))).toBe(true)
     expect(await exists(join(taskDir, 'wiki', 'manifest.json'))).toBe(false)
   })
@@ -1349,8 +1344,9 @@ test('workflow keeps raw artifacts and marks completed_with_errors when wiki com
         }),
       ])
     )
-    expect(detail.wiki.indexUrl).toBeNull()
+    expect(detail.status).toBe('completed')
     expect(detail.errorCount).toBe(nextTaskRecord.errors.length)
+    expect(detail).not.toHaveProperty('wiki')
     expect(detail).not.toHaveProperty('wikiCompileError')
     expect(detail.platforms).toEqual(
       expect.arrayContaining([
@@ -1735,18 +1731,6 @@ test('workflow skips persistence for items without article content or transcript
       {
         platform: 'weibo',
         files: [
-          {
-            name: 'discovery.json',
-            fileType: 'json',
-            phase: 'discovery',
-            url: 'https://smart-search.local/data/tasks/task_demo_filter_empty_items/weibo/discovery.json',
-          },
-          {
-            name: 'detail.json',
-            fileType: 'json',
-            phase: 'detail',
-            url: 'https://smart-search.local/data/tasks/task_demo_filter_empty_items/weibo/detail.json',
-          },
           {
             name: '有正文的微博.md',
             fileType: 'markdown',

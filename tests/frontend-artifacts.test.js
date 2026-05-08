@@ -263,6 +263,33 @@ test('collectPersistedTaskArticles returns only articles with artifact urls', ()
   ])
 })
 
+test('collectPersistedTaskArticles builds entries from platforms when items are hidden', () => {
+  const articles = collectPersistedTaskArticles({
+    platforms: [
+      {
+        platform: 'github',
+        files: [
+          {
+            name: 'Persisted Article.md',
+            fileType: 'markdown',
+            url: '/data/tasks/task_demo/github/Persisted%20Article.md',
+          },
+        ],
+      },
+    ],
+  })
+
+  expect(articles).toEqual([
+    expect.objectContaining({
+      itemId: null,
+      source: 'github',
+      title: 'Persisted Article',
+      artifactName: 'Persisted Article.md',
+      artifactUrl: '/data/tasks/task_demo/github/Persisted%20Article.md',
+    }),
+  ])
+})
+
 test('collectPersistedTaskArticles stays empty before data is written to disk', () => {
   const liveArticles = applyCrawlDataEvent([], {
     type: 'item.accepted',

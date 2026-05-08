@@ -23,6 +23,10 @@ function cloneProgress(progress = {}) {
   }
 }
 
+function normalizePublicTaskStatus(status) {
+  return status === 'completed_with_errors' ? 'completed' : status
+}
+
 function cloneDiagnostics(diagnostics = {}) {
   return {
     rejectedItems: Array.isArray(diagnostics.rejectedItems) ? diagnostics.rejectedItems : [],
@@ -199,14 +203,6 @@ function pickMarkdownContent(item) {
   return pickPrimaryWikiContent(item) || '暂无正文内容'
 }
 
-function normalizeTitleKey(value) {
-  return String(value ?? '')
-    .trim()
-    .replace(/\.md$/i, '')
-    .replace(/\s+/g, ' ')
-    .toLocaleLowerCase()
-}
-
 function renderItemMarkdown(item) {
   const title = item.title?.trim() || 'Untitled'
   const author = item.author?.trim() || '未知'
@@ -231,27 +227,6 @@ function renderItemMarkdown(item) {
     content,
     '',
   ].join('\n')
-}
-
-function parseItemMarkdownMetadata(markdown) {
-  const lines = String(markdown ?? '').replace(/\r\n/g, '\n').split('\n')
-  const contentHeadingIndex = lines.findIndex((line) => /^##\s*内容\s*$/.test(line.trim()))
-  const metadataLines = contentHeadingIndex >= 0 ? lines.slice(0, contentHeadingIndex) : lines
-  const titleLine = metadataLines.find((line) => /^#\s+/.test(line))
-  const metadata = {}
-
-  for (const line of metadataLines) {
-    const match = line.match(/^- ([^:：]+)[:：]\s*(.*)$/)
-
-    if (match) {
-      metadata[match[1].trim()] = match[2].trim()
-    }
-  }
-
-  return {
-    title: titleLine?.replace(/^#\s+/, '').trim() ?? '',
-    url: metadata.URL ?? metadata.url ?? '',
-  }
 }
 
 export function createTaskStore({
@@ -562,30 +537,6 @@ export function createTaskStore({
     }
   }
 
-  function getPlatformFilePhase(name) {
-    if (name === 'discovery.json') {
-      return 'discovery'
-    }
-
-    if (name === 'detail.json') {
-      return 'detail'
-    }
-
-    return null
-  }
-
-  function getPlatformFileSortRank(file) {
-    if (file.phase === 'discovery') {
-      return 0
-    }
-
-    if (file.phase === 'detail') {
-      return 1
-    }
-
-    return 2
-  }
-
   async function listPlatformFiles(taskId, platform) {
     async function walk(relativeDir = '') {
       const dirPath = relativeDir
@@ -611,27 +562,18 @@ export function createTaskStore({
     const files = await walk()
 
     return files
-      .filter((relativePath) => ['.md', '.json'].includes(extname(relativePath)))
+      .filter((relativePath) => extname(relativePath) === '.md')
       .map((relativePath) => {
-        const extension = extname(relativePath)
         const name = relativePath.split(sep).join('/')
 
         return {
           name,
-          fileType: extension === '.md' ? 'markdown' : 'json',
-          phase: getPlatformFilePhase(name),
+          fileType: 'markdown',
+          phase: null,
           url: buildPublicUrl(taskId, `${platform}/${name}`),
         }
       })
-      .sort((left, right) => {
-        const rankDifference = getPlatformFileSortRank(left) - getPlatformFileSortRank(right)
-
-        if (rankDifference !== 0) {
-          return rankDifference
-        }
-
-        return left.name.localeCompare(right.name)
-      })
+      .sort((left, right) => left.name.localeCompare(right.name))
   }
 
   async function listPlatforms(taskId) {
@@ -656,50 +598,6 @@ export function createTaskStore({
     }
 
     return platforms.sort((left, right) => left.platform.localeCompare(right.platform))
-  }
-
-  async function buildItemArtifactLookup(taskId, platforms) {
-    const byUrl = new Map()
-    const bySourceTitle = new Map()
-
-    await Promise.all(
-      (Array.isArray(platforms) ? platforms : []).flatMap((platform) =>
-        platform.files
-          .filter((file) => file.fileType === 'markdown' && file.url)
-          .map(async (file) => {
-            const markdown = await readFile(join(getPlatformDir(taskId, platform.platform), file.name), 'utf8')
-            const metadata = parseItemMarkdownMetadata(markdown)
-            const artifact = {
-              artifactName: file.name,
-              artifactUrl: file.url,
-            }
-            const normalizedUrl = normalizeDedupeUrl(metadata.url)
-            const titleKey = normalizeTitleKey(metadata.title || file.name)
-            const sourceTitleKey = `${normalizePlatformName(platform.platform)}:${titleKey}`
-
-            if (normalizedUrl) {
-              byUrl.set(normalizedUrl, artifact)
-            }
-
-            if (titleKey) {
-              bySourceTitle.set(sourceTitleKey, artifact)
-            }
-          })
-      )
-    )
-
-    return {
-      get(item) {
-        const normalizedUrl = normalizeDedupeUrl(item?.url)
-
-        if (normalizedUrl && byUrl.has(normalizedUrl)) {
-          return byUrl.get(normalizedUrl)
-        }
-
-        const titleKey = `${normalizePlatformName(item?.source)}:${normalizeTitleKey(item?.title)}`
-        return bySourceTitle.get(titleKey) ?? null
-      },
-    }
   }
 
   function getTaskSortTime(taskRecord) {
@@ -947,7 +845,7 @@ export function createTaskStore({
 
     return {
       taskId: taskRecord.taskId,
-      status: taskRecord.status,
+      status: normalizePublicTaskStatus(taskRecord.status),
       progress: cloneProgress(taskRecord.progress),
       activeNode: taskRecord.activeNode ?? null,
       lastEventAt: taskRecord.lastEventAt ?? null,
@@ -967,52 +865,26 @@ export function createTaskStore({
       return null
     }
 
-    const manifest = await readWikiManifest(taskId)
     const platforms = await listPlatforms(taskId)
-    const itemArtifacts = await buildItemArtifactLookup(taskId, platforms)
+    const progress = cloneProgress(taskRecord.progress)
+
+    progress.phase = normalizePublicTaskStatus(progress.phase)
 
     return {
       taskId: taskRecord.taskId,
       query: taskRecord.query,
-      status: taskRecord.status,
+      status: normalizePublicTaskStatus(taskRecord.status),
       createdAt: taskRecord.createdAt ?? null,
       startedAt: taskRecord.startedAt ?? null,
       finishedAt: taskRecord.finishedAt ?? null,
       dataReadyAt: taskRecord.dataReadyAt ?? null,
       reportStatus: taskRecord.reportStatus ?? 'pending',
-      progress: cloneProgress(taskRecord.progress),
+      progress,
       activeNode: taskRecord.activeNode ?? null,
       lastEventAt: taskRecord.lastEventAt ?? null,
       itemCount: taskRecord.itemIndex.length,
       errorCount: taskRecord.errors.length,
-      timing: buildTimingSummary(taskRecord),
-      items: taskRecord.itemIndex.map((item) => {
-        const artifact = itemArtifacts.get(item)
-
-        return {
-          itemId: item.itemId ?? null,
-          source: item.source ?? null,
-          sourceKey: item.sourceKey ?? null,
-          title: item.title ?? null,
-          url: item.url ?? null,
-          detailStatus: item.detailStatus ?? null,
-          artifactName: artifact?.artifactName ?? null,
-          artifactUrl: artifact?.artifactUrl ?? null,
-        }
-      }),
       platforms,
-      wiki: {
-        indexUrl: manifest?.entryPage?.publicUrl ?? null,
-        overviewUrl: manifest?.overviewPage?.publicUrl ?? null,
-        pageCount: manifest?.pageCount ?? 0,
-        pages: Array.isArray(manifest?.pages)
-          ? manifest.pages.map((page) => ({
-              title: page.title,
-              pageType: page.pageType,
-              url: page.publicUrl,
-            }))
-          : [],
-      },
     }
   }
 
