@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { AIMessage } from '@langchain/core/messages'
 import { createResultValidatorAgent } from '../src/agents/result-validator.js'
 import { createSourceCatalog } from '../src/lib/source-catalog.js'
 
@@ -10,6 +11,27 @@ function createCapturingModelStub(response, calls) {
         async invoke(messages) {
           calls.push({ type: 'invoke', messages })
           return response
+        },
+      }
+    },
+  }
+}
+
+function createContentBlockMessageModelStub(response, calls) {
+  return {
+    withStructuredOutput(schema, config) {
+      calls.push({ type: 'schema', schema, config })
+      return {
+        async invoke(messages) {
+          calls.push({ type: 'invoke', messages })
+          return new AIMessage({
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(response),
+              },
+            ],
+          })
         },
       }
     },
@@ -328,12 +350,78 @@ test('result validator uses an evidence package when provided', async () => {
   expect(payload.items).toBeUndefined()
   expect(calls.find((call) => call.type === 'schema').config).toEqual({
     method: 'jsonMode',
+    includeRaw: true,
   })
   expect(invokeCall.messages[0].content).toContain('evidence package')
   expect(invokeCall.messages[0].content).toContain('不要进行新的网页搜索')
   expect(invokeCall.messages[0].content).toContain('isSatisfied')
   expect(invokeCall.messages[0].content).toContain('satisfactionScore')
   expect(invokeCall.messages[0].content).toContain('coverageScore')
+})
+
+test('result validator parses jsonMode AIMessage content blocks', async () => {
+  const calls = []
+  const validator = createResultValidatorAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createContentBlockMessageModelStub(
+      {
+        isSatisfied: true,
+        satisfactionScore: 0.91,
+        coverageScore: 0.88,
+        missingAspects: [],
+        sourceGaps: [],
+        retryKeywords: [],
+        retrySourceAdvice: [],
+        retryReason: '',
+        decision: 'accept',
+      },
+      calls
+    ),
+  })
+
+  const result = await validator.validate({
+    query: 'AI Agent 行业资讯',
+    plan: {
+      focusTopic: 'AI Agent',
+      keywords: ['AI Agent 行业资讯'],
+      sourcePlans: [
+        {
+          sourceKey: '36kr.search',
+          keywords: ['AI Agent 行业资讯'],
+          discoveryLimit: 5,
+        },
+      ],
+    },
+    items: [
+      {
+        source: '36kr',
+        sourceKey: '36kr.search',
+        title: 'AI Agent 行业落地加速',
+        url: 'https://36kr.com/p/2',
+        detailStatus: 'succeeded',
+        articleContent: '行业落地正文',
+      },
+      {
+        source: '知乎',
+        sourceKey: 'zhihu.search',
+        title: 'AI Agent 产品观察',
+        url: 'https://www.zhihu.com/question/1',
+        detailStatus: 'succeeded',
+        articleContent: '产品观察正文',
+      },
+    ],
+  })
+
+  expect(calls.find((call) => call.type === 'schema').config).toEqual(
+    expect.objectContaining({ method: 'jsonMode' })
+  )
+  expect(result).toEqual(
+    expect.objectContaining({
+      isSatisfied: true,
+      decision: 'accept',
+      validatorStage: 'llm',
+    })
+  )
 })
 
 test('result validator short-circuits evidence packages with known coverage gaps', async () => {

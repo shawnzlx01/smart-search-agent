@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test'
+import { AIMessage } from '@langchain/core/messages'
+import { zodResponseFormat } from 'openai/helpers/zod'
 import { createEvaluatorAgent } from '../src/agents/evaluator.js'
 import { createSourceCatalog } from '../src/lib/source-catalog.js'
 
@@ -9,6 +11,44 @@ function createCapturingModelStub(response, calls) {
         async invoke(messages) {
           calls.push(messages)
           return response
+        },
+      }
+    },
+  }
+}
+
+function createStrictSchemaCheckingModelStub(response, calls) {
+  return {
+    withStructuredOutput(schema, config) {
+      zodResponseFormat(schema, 'extract')
+      calls.push({ schema, config })
+
+      return {
+        async invoke(messages) {
+          calls.push(messages)
+          return response
+        },
+      }
+    },
+  }
+}
+
+function createContentBlockMessageModelStub(response, calls) {
+  return {
+    withStructuredOutput(schema, config) {
+      calls.push({ schema, config })
+
+      return {
+        async invoke(messages) {
+          calls.push(messages)
+          return new AIMessage({
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(response),
+              },
+            ],
+          })
         },
       }
     },
@@ -101,6 +141,121 @@ test('evaluator prompt includes available sources and best-effort policy', async
   expect(calls[0][1].content).toContain('"arxiv.search"')
   expect(calls[0][0].content).toContain('best-effort')
   expect(calls[0][0].content).toContain('不能因为没有理想来源就阻断爬取')
+})
+
+test('evaluator structured output schema is compatible with OpenAI strict response formats', async () => {
+  const calls = []
+  const evaluator = createEvaluatorAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createStrictSchemaCheckingModelStub(
+      {
+        isMatch: false,
+        decision: 'revise',
+        score: 0.7,
+        problems: ['文章维度可优化'],
+        blockingProblems: [],
+        warnings: ['文章源可补充'],
+        keywordAdvice: ['AI Agent 深度文章'],
+        sourceAdvice: [],
+        retryTargets: [
+          {
+            type: 'keyword',
+            aspectId: null,
+            reason: null,
+            advice: [' AI Agent 深度文章 '],
+          },
+        ],
+        aspectEvaluations: [
+          {
+            aspectId: 'articles',
+            keywordStatus: null,
+            sourceStatus: null,
+            bindingStatus: null,
+          },
+        ],
+        retryReason: '需要补充文章关键词',
+      },
+      calls
+    ),
+  })
+
+  const result = await evaluator.evaluate({
+    query: '最近 AI Agent 方向有哪些热门产品、文章和讨论',
+    plan: {
+      focusTopic: 'AI Agent',
+      keywords: ['AI Agent 热门产品', 'AI Agent 文章', 'AI Agent 讨论'],
+      sourcePlans: [
+        {
+          sourceKey: '36kr.search',
+          keywords: ['AI Agent 热门产品', 'AI Agent 文章'],
+          discoveryLimit: 10,
+        },
+      ],
+    },
+  })
+
+  expect(calls[0]).toEqual(expect.objectContaining({ schema: expect.any(Object) }))
+  expect(calls[0].config).toEqual(expect.objectContaining({ method: 'jsonMode' }))
+  expect(result.decision).toBe('revise')
+  expect(result.retryTargets[0]).toEqual({
+    type: 'keyword',
+    aspectId: undefined,
+    reason: '',
+    advice: ['AI Agent 深度文章'],
+  })
+  expect(result.aspectEvaluations[0]).toEqual({
+    aspectId: 'articles',
+    keywordStatus: 'unknown',
+    sourceStatus: 'unknown',
+    bindingStatus: 'unknown',
+  })
+})
+
+test('evaluator parses jsonMode AIMessage content blocks', async () => {
+  const calls = []
+  const evaluator = createEvaluatorAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createContentBlockMessageModelStub(
+      {
+        isMatch: true,
+        decision: 'accept',
+        score: 0.93,
+        problems: [],
+        blockingProblems: [],
+        warnings: [],
+        keywordAdvice: [],
+        sourceAdvice: [],
+        retryTargets: [],
+        aspectEvaluations: [],
+        retryReason: '',
+      },
+      calls
+    ),
+  })
+
+  const result = await evaluator.evaluate({
+    query: '最近 AI Agent 方向有哪些热门文章',
+    plan: {
+      focusTopic: 'AI Agent',
+      keywords: ['AI Agent 热门文章'],
+      sourcePlans: [
+        {
+          sourceKey: '36kr.search',
+          keywords: ['AI Agent 热门文章'],
+          discoveryLimit: 10,
+        },
+      ],
+    },
+  })
+
+  expect(calls[0].config).toEqual(expect.objectContaining({ method: 'jsonMode' }))
+  expect(result).toEqual(
+    expect.objectContaining({
+      isMatch: true,
+      decision: 'accept',
+      score: 0.93,
+    })
+  )
 })
 
 test('evaluator system prompt defines bounded evaluation criteria and output rules', async () => {

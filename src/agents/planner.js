@@ -4,6 +4,7 @@ import { loadGptModelEnv } from '../lib/env.js'
 import { withTimeout } from '../lib/promise-timeout.js'
 import { routeSourcesForIntentPlan } from '../lib/source-router.js'
 import { assembleSearchPlan } from '../lib/plan-assembler.js'
+import { isJsonModeOutputParseError, parseJsonModeOutput } from '../lib/json-mode-output.js'
 
 const searchPlanSchema = z.object({
   focusTopic: z.string().min(1),
@@ -19,16 +20,30 @@ const searchPlanSchema = z.object({
     .min(1),
 })
 
+const intentPlanAspectSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().nullable().optional(),
+  contentTypes: z.array(z.string()).min(1),
+  freshness: z.string().nullable().optional(),
+  keywords: z.array(z.string()).min(1),
+})
+
 const intentPlanSchema = z.object({
   focusTopic: z.string().min(1),
-  languages: z.array(z.string()).optional().default([]),
+  languages: z.array(z.string()).nullable().optional().default([]),
+  aspects: z.array(intentPlanAspectSchema).min(1),
+})
+
+const intentPlanStructuredOutputSchema = z.object({
+  focusTopic: z.string().min(1),
+  languages: z.array(z.string()).nullable(),
   aspects: z
     .array(
       z.object({
         id: z.string().min(1),
-        label: z.string().optional(),
+        label: z.string().nullable(),
         contentTypes: z.array(z.string()).min(1),
-        freshness: z.string().optional(),
+        freshness: z.string().nullable(),
         keywords: z.array(z.string()).min(1),
       })
     )
@@ -76,7 +91,7 @@ function normalizeIntentPlan(response) {
   return {
     ...parsedPlan,
     focusTopic: parsedPlan.focusTopic.trim(),
-    languages: parsedPlan.languages.map((language) => language.trim()).filter(Boolean),
+    languages: (parsedPlan.languages ?? []).map((language) => language.trim()).filter(Boolean),
     aspects: parsedPlan.aspects.map((aspect) => {
       const id = aspect.id.trim()
 
@@ -84,6 +99,7 @@ function normalizeIntentPlan(response) {
         ...aspect,
         id,
         label: aspect.label?.trim() || id,
+        freshness: aspect.freshness?.trim() || undefined,
         contentTypes: aspect.contentTypes.map((contentType) => contentType.trim()).filter(Boolean),
         keywords: aspect.keywords.map((keyword) => keyword.trim()).filter(Boolean),
       }
@@ -257,7 +273,7 @@ function buildPlannerPrompt({ query, feedback, sourceCatalog, targetItemCount, a
 
 export function createPlannerAgent({
   sourceCatalog,
-  targetItemCount = 100,
+  targetItemCount = 80,
   model = createChatOpenAI(),
   timeoutMs = loadGptModelEnv().timeoutMs,
 } = {}) {
@@ -274,8 +290,11 @@ export function createPlannerAgent({
     }
 
     try {
-      const runnable = model.withStructuredOutput(intentPlanSchema)
-      const response = await withTimeout(
+      const runnable = model.withStructuredOutput(intentPlanStructuredOutputSchema, {
+        method: 'jsonMode',
+        includeRaw: true,
+      })
+      const rawResponse = await withTimeout(
         () =>
           runnable.invoke(
             buildPlannerPrompt({ query, feedback, sourceCatalog, targetItemCount, attempt })
@@ -286,13 +305,14 @@ export function createPlannerAgent({
             createPlannerError('PLANNER_TIMEOUT', `Planner invocation timed out after ${timeoutMs}ms`),
         }
       )
+      const response = parseJsonModeOutput(rawResponse)
       return normalizePlan(response, sourceCatalog, feedback)
     } catch (error) {
       if (error?.code === 'PLANNER_SOURCE_PLAN_INVALID' || error?.code === 'PLANNER_TIMEOUT') {
         throw error
       }
 
-      if (error instanceof z.ZodError) {
+      if (error instanceof z.ZodError || isJsonModeOutputParseError(error)) {
         throw createPlannerError('PLANNER_RESPONSE_INVALID', error.message, error)
       }
 

@@ -3,6 +3,7 @@ import { createChatOpenAI } from '../lib/openai.js'
 import { loadGptModelEnv } from '../lib/env.js'
 import { withTimeout } from '../lib/promise-timeout.js'
 import { evaluateResultValidationRules } from '../lib/result-validation-rules.js'
+import { isJsonModeOutputParseError, parseJsonModeOutput } from '../lib/json-mode-output.js'
 
 const resultValidationSchema = z.object({
   isSatisfied: z.boolean(),
@@ -310,6 +311,7 @@ export function createResultValidatorAgent({
     try {
       const runnable = resolvedModel.withStructuredOutput(resultValidationSchema, {
         method: 'jsonMode',
+        includeRaw: true,
       })
       const messages = evidencePackage
         ? buildEvidencePackagePrompt({
@@ -332,7 +334,7 @@ export function createResultValidatorAgent({
             maxItems: maxPromptItems,
             maxContentPreviewChars,
           })
-      const response = await withTimeout(
+      const rawResponse = await withTimeout(
         () => runnable.invoke(messages),
         {
           timeoutMs: resolvedTimeoutMs,
@@ -343,9 +345,10 @@ export function createResultValidatorAgent({
             ),
         }
       )
+      const response = parseJsonModeOutput(rawResponse, resultValidationSchema)
 
       return {
-        ...resultValidationSchema.parse(response),
+        ...response,
         validatorStage: evidencePackage ? 'evidence_llm' : 'llm',
         attempt,
         stats: rules.stats,
@@ -355,7 +358,7 @@ export function createResultValidatorAgent({
         throw error
       }
 
-      if (error instanceof z.ZodError) {
+      if (error instanceof z.ZodError || isJsonModeOutputParseError(error)) {
         throw createResultValidatorError(
           'RESULT_VALIDATOR_RESPONSE_INVALID',
           error.message,

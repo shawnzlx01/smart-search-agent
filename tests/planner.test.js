@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test'
+import { AIMessage } from '@langchain/core/messages'
+import { zodResponseFormat } from 'openai/helpers/zod'
 import { createPlannerAgent } from '../src/agents/planner.js'
 import { createSourceCatalog } from '../src/lib/source-catalog.js'
 
@@ -33,6 +35,42 @@ function createFailingModelStub() {
       return {
         async invoke() {
           throw new Error('model should not be called')
+        },
+      }
+    },
+  }
+}
+
+function createStrictSchemaCheckingModelStub(response, calls) {
+  return {
+    withStructuredOutput(schema, config) {
+      zodResponseFormat(schema, 'extract')
+      calls.push({ schema, config })
+
+      return {
+        async invoke() {
+          return response
+        },
+      }
+    },
+  }
+}
+
+function createContentBlockMessageModelStub(response, calls) {
+  return {
+    withStructuredOutput(schema, config) {
+      calls.push({ schema, config })
+
+      return {
+        async invoke() {
+          return new AIMessage({
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(response),
+              },
+            ],
+          })
         },
       }
     },
@@ -157,6 +195,108 @@ test('planner prompt requires source-aware best-effort coverage', async () => {
   expect(calls[0][0].content).toContain('不要因为缺少完美来源就放弃某个维度')
   expect(calls[0][1].content).toContain('"availableSources"')
   expect(calls[0][1].content).toContain('"arxiv.search"')
+})
+
+test('planner structured output schema is compatible with OpenAI strict response formats', async () => {
+  const calls = []
+  const planner = createPlannerAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createStrictSchemaCheckingModelStub(
+      {
+        focusTopic: 'AI Agent',
+        languages: ['zh', 'en'],
+        aspects: [
+          {
+            id: 'articles',
+            label: '文章',
+            contentTypes: ['article'],
+            freshness: 'recent',
+            keywords: ['AI Agent 文章'],
+          },
+        ],
+      },
+      calls
+    ),
+  })
+
+  const plan = await planner.plan({
+    query: 'AI Agent 文章',
+    feedback: null,
+    attempt: 1,
+  })
+
+  expect(calls).toHaveLength(1)
+  expect(calls[0].config).toEqual(expect.objectContaining({ method: 'jsonMode' }))
+  expect(plan.focusTopic).toBe('AI Agent')
+})
+
+test('planner parses jsonMode AIMessage content blocks', async () => {
+  const calls = []
+  const planner = createPlannerAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createContentBlockMessageModelStub(
+      {
+        focusTopic: 'AI Agent',
+        languages: ['zh'],
+        aspects: [
+          {
+            id: 'articles',
+            label: '文章',
+            contentTypes: ['article'],
+            freshness: 'recent',
+            keywords: ['AI Agent 文章'],
+          },
+        ],
+      },
+      calls
+    ),
+  })
+
+  const plan = await planner.plan({
+    query: 'AI Agent 文章',
+    feedback: null,
+    attempt: 1,
+  })
+
+  expect(calls[0].config).toEqual(expect.objectContaining({ method: 'jsonMode' }))
+  expect(plan.focusTopic).toBe('AI Agent')
+  expect(plan.intentPlan.aspects[0]).toEqual(
+    expect.objectContaining({
+      id: 'articles',
+      keywords: ['AI Agent 文章'],
+    })
+  )
+})
+
+test('planner prompt uses 80 as the default target item count', async () => {
+  const calls = []
+  const planner = createPlannerAgent({
+    sourceCatalog: createSourceCatalog(),
+    model: createCapturingModelStub(
+      {
+        focusTopic: 'AI Agent',
+        languages: ['zh'],
+        aspects: [
+          {
+            id: 'articles',
+            label: '文章',
+            contentTypes: ['article'],
+            freshness: 'recent',
+            keywords: ['AI Agent 文章'],
+          },
+        ],
+      },
+      calls
+    ),
+  })
+
+  await planner.plan({
+    query: 'AI Agent 文章',
+    feedback: null,
+    attempt: 1,
+  })
+
+  expect(JSON.parse(calls[0][1].content).targetItemCount).toBe(80)
 })
 
 test('planner prompt turns evaluator feedback into explicit rewrite guidance', async () => {

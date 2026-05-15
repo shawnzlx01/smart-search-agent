@@ -2,24 +2,25 @@ import { z } from 'zod'
 import { createChatOpenAI } from '../lib/openai.js'
 import { loadGptModelEnv } from '../lib/env.js'
 import { withTimeout } from '../lib/promise-timeout.js'
+import { isJsonModeOutputParseError, parseJsonModeOutput } from '../lib/json-mode-output.js'
 
 const retryTargetSchema = z.object({
   type: z.string(),
-  aspectId: z.string().optional(),
-  reason: z.string().optional().default(''),
+  aspectId: z.string().nullable().optional(),
+  reason: z.string().nullable().optional().default(''),
   advice: z.array(z.string()).optional().default([]),
 })
 
 const aspectEvaluationSchema = z.object({
   aspectId: z.string(),
-  keywordStatus: z.string().optional().default('unknown'),
-  sourceStatus: z.string().optional().default('unknown'),
-  bindingStatus: z.string().optional().default('unknown'),
+  keywordStatus: z.string().nullable().optional().default('unknown'),
+  sourceStatus: z.string().nullable().optional().default('unknown'),
+  bindingStatus: z.string().nullable().optional().default('unknown'),
 })
 
 const evaluationSchema = z.object({
-  isMatch: z.boolean().optional(),
-  decision: z.enum(['accept', 'revise', 'reject']).optional(),
+  isMatch: z.boolean().nullable().optional(),
+  decision: z.enum(['accept', 'revise', 'reject']).nullable().optional(),
   score: z.number().min(0).max(1),
   problems: z.array(z.string()).optional().default([]),
   blockingProblems: z.array(z.string()).optional().default([]),
@@ -28,13 +29,41 @@ const evaluationSchema = z.object({
   sourceAdvice: z.array(z.string()).optional().default([]),
   retryTargets: z.array(retryTargetSchema).optional().default([]),
   aspectEvaluations: z.array(aspectEvaluationSchema).optional().default([]),
-  retryReason: z.string().optional().default(''),
+  retryReason: z.string().nullable().optional().default(''),
+})
+
+const retryTargetStructuredOutputSchema = z.object({
+  type: z.string(),
+  aspectId: z.string().nullable(),
+  reason: z.string().nullable(),
+  advice: z.array(z.string()),
+})
+
+const aspectEvaluationStructuredOutputSchema = z.object({
+  aspectId: z.string(),
+  keywordStatus: z.string().nullable(),
+  sourceStatus: z.string().nullable(),
+  bindingStatus: z.string().nullable(),
+})
+
+const evaluationStructuredOutputSchema = z.object({
+  isMatch: z.boolean().nullable(),
+  decision: z.enum(['accept', 'revise', 'reject']).nullable(),
+  score: z.number().min(0).max(1),
+  problems: z.array(z.string()),
+  blockingProblems: z.array(z.string()),
+  warnings: z.array(z.string()),
+  keywordAdvice: z.array(z.string()),
+  sourceAdvice: z.array(z.string()),
+  retryTargets: z.array(retryTargetStructuredOutputSchema),
+  aspectEvaluations: z.array(aspectEvaluationStructuredOutputSchema),
+  retryReason: z.string(),
 })
 
 function normalizeEvaluation(response) {
   const parsedEvaluation = evaluationSchema.parse(response)
   const decision =
-    parsedEvaluation.decision ??
+    parsedEvaluation.decision ||
     (parsedEvaluation.isMatch === true ? 'accept' : parsedEvaluation.score >= 0.6 ? 'revise' : 'reject')
   const isMatch = parsedEvaluation.isMatch ?? decision === 'accept'
 
@@ -42,6 +71,19 @@ function normalizeEvaluation(response) {
     ...parsedEvaluation,
     isMatch,
     decision,
+    retryReason: parsedEvaluation.retryReason?.trim() || '',
+    retryTargets: parsedEvaluation.retryTargets.map((target) => ({
+      ...target,
+      aspectId: target.aspectId?.trim() || undefined,
+      reason: target.reason?.trim() || '',
+      advice: target.advice.map((entry) => entry.trim()).filter(Boolean),
+    })),
+    aspectEvaluations: parsedEvaluation.aspectEvaluations.map((aspectEvaluation) => ({
+      ...aspectEvaluation,
+      keywordStatus: aspectEvaluation.keywordStatus?.trim() || 'unknown',
+      sourceStatus: aspectEvaluation.sourceStatus?.trim() || 'unknown',
+      bindingStatus: aspectEvaluation.bindingStatus?.trim() || 'unknown',
+    })),
   }
 }
 
@@ -96,10 +138,11 @@ function buildEvaluatorPrompt({ query, plan, sourceCatalog }) {
 
 输出要求:
 - 只输出结构化评估结果，不要 Markdown，不要解释过程。
-- 必须输出 decision、score、problems、keywordAdvice、sourceAdvice、retryTargets、retryReason。
+- 必须输出 isMatch、decision、score、problems、blockingProblems、warnings、keywordAdvice、sourceAdvice、retryTargets、aspectEvaluations、retryReason。
 - retryTargets.type 使用 intent、keyword、source、assembler 中的一种，用来指示局部重跑目标。
-- problems、keywordAdvice、sourceAdvice、warnings 每项最多 3 条，每条简短明确。
-- decision=accept 时 isMatch=true，problems、keywordAdvice、sourceAdvice、warnings、retryTargets 使用空数组，retryReason 使用空字符串。
+- retryTargets.aspectId、retryTargets.reason、aspectEvaluations.*Status 不适用时输出 null。
+- problems、blockingProblems、keywordAdvice、sourceAdvice、warnings 每项最多 3 条，每条简短明确。
+- decision=accept 时 isMatch=true，problems、blockingProblems、keywordAdvice、sourceAdvice、warnings、retryTargets、aspectEvaluations 使用空数组，retryReason 使用空字符串。
 - decision=revise 或 reject 时 isMatch=false，retryReason 必须用一句话说明为什么需要局部重试或为什么被阻断。`,
     },
     {
@@ -134,8 +177,11 @@ export function createEvaluatorAgent({
     const prompt = buildEvaluatorPrompt({ query, plan, sourceCatalog })
 
     try {
-      const runnable = model.withStructuredOutput(evaluationSchema)
-      const response = await withTimeout(() => runnable.invoke(prompt), {
+      const runnable = model.withStructuredOutput(evaluationStructuredOutputSchema, {
+        method: 'jsonMode',
+        includeRaw: true,
+      })
+      const rawResponse = await withTimeout(() => runnable.invoke(prompt), {
         timeoutMs,
         onTimeout: () =>
           createEvaluatorError(
@@ -143,12 +189,13 @@ export function createEvaluatorAgent({
             `Evaluator invocation timed out after ${timeoutMs}ms`
           ),
       })
+      const response = parseJsonModeOutput(rawResponse, evaluationSchema)
 
       return normalizeEvaluation(response)
     } catch (error) {
       let nextError = error
 
-      if (error instanceof z.ZodError) {
+      if (error instanceof z.ZodError || isJsonModeOutputParseError(error)) {
         nextError = createEvaluatorError('EVALUATOR_RESPONSE_INVALID', error.message, error)
       } else if (error?.code !== 'EVALUATOR_TIMEOUT') {
         nextError = createEvaluatorError(

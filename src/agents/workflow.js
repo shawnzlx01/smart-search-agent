@@ -1105,10 +1105,11 @@ export function createWorkflowRunner({
   buildEvidencePackage = buildResultEvidencePackage,
   wikiCompileEnabled = false,
   wikiCompileMaxItems = DEFAULT_WIKI_COMPILE_MAX_ITEMS,
-  targetItemCount = 100,
+  targetItemCount = 80,
   discoveryConcurrency = 3,
-  detailConcurrency = 2,
+  detailConcurrency = 6,
   sourceFailureThreshold = 3,
+  resultValidationRetryLimit = 0,
 } = {}) {
   function logWorkflowDebugInfo(entry) {
     if (debugLogs) {
@@ -2353,45 +2354,73 @@ export function createWorkflowRunner({
       throw error
     }
 
-    const shouldRetry = validation.decision === 'retry'
+    const requestedRetry = validation.decision === 'retry'
+    const previousResultValidationRetries = state.resultValidationAttempts.filter(
+      (attempt) => attempt?.decision === 'retry' && !attempt?.retrySuppressed
+    ).length
+    const allowedResultValidationRetries =
+      Number.isInteger(resultValidationRetryLimit) && resultValidationRetryLimit >= 0
+        ? resultValidationRetryLimit
+        : 0
+    const hasResultValidationRetryBudget =
+      previousResultValidationRetries < allowedResultValidationRetries
+    const hasWorkflowRetryBudget = state.retryCount < state.maxRetryCount
+    const shouldRetry =
+      requestedRetry && hasResultValidationRetryBudget && hasWorkflowRetryBudget
+    const retrySuppressed = requestedRetry && !shouldRetry
+    const retrySuppressedReason = retrySuppressed
+      ? hasResultValidationRetryBudget
+        ? 'workflow_retry_budget_exhausted'
+        : 'result_validation_retry_limit_exhausted'
+      : null
+    const normalizedValidation = retrySuppressed
+      ? {
+          ...validation,
+          retrySuppressed: true,
+          retrySuppressedReason,
+        }
+      : validation
     const nextRetryCount = shouldRetry ? state.retryCount + 1 : state.retryCount
-    const retryBudgetExhausted = shouldRetry && nextRetryCount > state.maxRetryCount
-    const shouldCompilePartialWiki = retryBudgetExhausted && hasAcceptedWorkflowItems(state)
+    const shouldFinalizePartialResults = retrySuppressed && hasAcceptedWorkflowItems(state)
     const reportAction = wikiCompileEnabled ? 'compileWiki' : 'finalizeTask'
     const nextAction =
-      validation.decision === 'accept'
+      normalizedValidation.decision === 'accept'
         ? reportAction
-        : shouldRetry && nextRetryCount <= state.maxRetryCount
+        : shouldRetry
           ? 'planner'
-          : shouldCompilePartialWiki
+          : shouldFinalizePartialResults
             ? reportAction
             : 'failTask'
-    const nextErrors = shouldCompilePartialWiki
-      ? [...state.errors, buildResultValidationError(validation)]
+    const nextErrors = shouldFinalizePartialResults
+      ? [...state.errors, buildResultValidationError(normalizedValidation)]
       : state.errors
     const nextValidationAttempts = [
       ...state.resultValidationAttempts,
       {
         attempt,
-        ...validation,
+        ...normalizedValidation,
       },
     ]
-    const validationSummary = summarizeResultValidation(validation, nextAction, nextRetryCount)
+    const validationSummary = summarizeResultValidation(
+      normalizedValidation,
+      nextAction,
+      nextRetryCount
+    )
     const nextFeedback =
-      validation.decision === 'accept'
-        ? null
-        : {
-            ...validation,
-            problems: validation.missingAspects,
-            keywordAdvice: validation.retryKeywords,
-            sourceAdvice: validation.retrySourceAdvice,
+      shouldRetry
+        ? {
+            ...normalizedValidation,
+            problems: normalizedValidation.missingAspects,
+            keywordAdvice: normalizedValidation.retryKeywords,
+            sourceAdvice: normalizedValidation.retrySourceAdvice,
           }
+        : null
 
     await publishAssistantMessage(state.taskId, {
       messageId: createAssistantMessageId('result_validator', state.taskId, attempt),
       phase: 'resultValidator',
       title: '结果校验输出',
-      text: buildResultValidatorTranscriptText(validation, validationSummary),
+      text: buildResultValidatorTranscriptText(normalizedValidation, validationSummary),
       preserveLegacy: true,
     })
 
@@ -2729,6 +2758,10 @@ export function createWorkflowRunner({
     }
 
     if (latestValidation?.decision === 'retry') {
+      if (latestValidation.retrySuppressed) {
+        return hasAcceptedWorkflowItems(state) ? reportNode : 'failTask'
+      }
+
       if (state.retryCount <= state.maxRetryCount) {
         return 'planner'
       }

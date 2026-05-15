@@ -7,12 +7,13 @@ const DEFAULT_CORS_ORIGIN = '*'
 const DEFAULT_DATA_DIR = 'data'
 const DEFAULT_OPENAI_TIMEOUT_MS = 120000
 const DEFAULT_RESULT_VALIDATOR_TIMEOUT_MS = 60000
-const DEFAULT_RESULT_VALIDATOR_MODEL = 'gpt-5.4-mini'
+const DEFAULT_GPT_MODEL = 'gpt-5.4-mini'
+const DEFAULT_RESULT_VALIDATOR_MODEL = DEFAULT_GPT_MODEL
 const DEFAULT_RESULT_VALIDATOR_REASONING_EFFORT = 'low'
 const DEFAULT_RESULT_VALIDATOR_VERBOSITY = 'low'
 const DEFAULT_WIKI_COMPILE_TIMEOUT_MS = 900000
 const DEFAULT_WORKFLOW_DISCOVERY_CONCURRENCY = 5
-const DEFAULT_WORKFLOW_DETAIL_CONCURRENCY = 4
+const DEFAULT_WORKFLOW_DETAIL_CONCURRENCY = 6
 const DEFAULT_WORKFLOW_SOURCE_FAILURE_THRESHOLD = 3
 const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high'])
 const VALID_VERBOSITY_LEVELS = new Set(['low', 'medium', 'high'])
@@ -104,7 +105,7 @@ export function loadGptModelEnv(env = process.env) {
   return {
     apiKey: env.OPENAI_API_KEY,
     baseUrl: env.OPENAI_BASE_URL,
-    model: env.OPENAI_MODEL?.trim() || 'gpt-4.1-mini',
+    model: env.OPENAI_MODEL?.trim() || DEFAULT_GPT_MODEL,
     temperature: Number.isNaN(temperature) ? 0 : temperature,
     maxRetries: Number.isNaN(maxRetries) ? 2 : maxRetries,
     timeoutMs: parseTimeoutMs(env.OPENAI_TIMEOUT_MS, DEFAULT_OPENAI_TIMEOUT_MS),

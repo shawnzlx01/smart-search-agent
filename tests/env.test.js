@@ -53,13 +53,13 @@ test('loadEnv exposes workflow throughput controls with safe defaults and overri
   })
 
   expect(defaultEnv.workflowDiscoveryConcurrency).toBe(5)
-  expect(defaultEnv.workflowDetailConcurrency).toBe(4)
+  expect(defaultEnv.workflowDetailConcurrency).toBe(6)
   expect(defaultEnv.workflowSourceFailureThreshold).toBe(3)
   expect(overriddenEnv.workflowDiscoveryConcurrency).toBe(7)
   expect(overriddenEnv.workflowDetailConcurrency).toBe(6)
   expect(overriddenEnv.workflowSourceFailureThreshold).toBe(4)
   expect(invalidEnv.workflowDiscoveryConcurrency).toBe(5)
-  expect(invalidEnv.workflowDetailConcurrency).toBe(4)
+  expect(invalidEnv.workflowDetailConcurrency).toBe(6)
   expect(invalidEnv.workflowSourceFailureThreshold).toBe(3)
 })
 
@@ -78,6 +78,7 @@ test('loadGptModelEnv exposes longer model timeout defaults and overrides', () =
     RESULT_VALIDATOR_TIMEOUT_MS: '90000',
   })
 
+  expect(defaultEnv.model).toBe('gpt-5.4-mini')
   expect(defaultEnv.timeoutMs).toBe(120000)
   expect(defaultEnv.resultValidatorTimeoutMs).toBe(60000)
   expect(overriddenEnv.timeoutMs).toBe(15000)
@@ -87,7 +88,7 @@ test('loadGptModelEnv exposes longer model timeout defaults and overrides', () =
 test('loadGptModelEnv uses a fast low-effort model for result validation by default', () => {
   const defaultEnv = loadGptModelEnv({})
   const overriddenEnv = loadGptModelEnv({
-    RESULT_VALIDATOR_MODEL: 'gpt-5.4',
+    RESULT_VALIDATOR_MODEL: 'custom-result-model',
     RESULT_VALIDATOR_REASONING_EFFORT: 'medium',
     RESULT_VALIDATOR_VERBOSITY: 'medium',
   })
@@ -95,7 +96,7 @@ test('loadGptModelEnv uses a fast low-effort model for result validation by defa
   expect(defaultEnv.resultValidatorModel).toBe('gpt-5.4-mini')
   expect(defaultEnv.resultValidatorReasoningEffort).toBe('low')
   expect(defaultEnv.resultValidatorVerbosity).toBe('low')
-  expect(overriddenEnv.resultValidatorModel).toBe('gpt-5.4')
+  expect(overriddenEnv.resultValidatorModel).toBe('custom-result-model')
   expect(overriddenEnv.resultValidatorReasoningEffort).toBe('medium')
   expect(overriddenEnv.resultValidatorVerbosity).toBe('medium')
 })

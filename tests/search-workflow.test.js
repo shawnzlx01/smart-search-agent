@@ -2083,6 +2083,135 @@ test('workflow reserves candidate slots for late source plans with detail suppor
   })
 })
 
+test('workflow limits default detail candidates to 80', async () => {
+  await withTempDir(async (dataDir) => {
+    let detailCandidateCount = 0
+    const taskStore = createTaskStore({
+      dataDir,
+      generateTaskId: () => 'task_default_target_item_count',
+    })
+    const taskRecord = await taskStore.createTask({
+      query: 'AI Agent 详情',
+      requestId: 'req_default_target_item_count',
+    })
+    const sourceCatalog = {
+      buildDiscoveryCommands() {
+        return [
+          {
+            source: 'test',
+            sourceKey: 'test.search',
+            keyword: 'AI Agent 详情',
+            argv: ['opencli', 'test', 'search'],
+          },
+        ]
+      },
+      parseDiscoveryOutput(commandRun) {
+        return Array.from({ length: 81 }, (_, index) => {
+          const rank = index + 1
+
+          return {
+            candidateId: `cand_${rank}`,
+            source: 'test',
+            sourceKey: 'test.search',
+            contentType: 'article',
+            title: `AI Agent 详情 ${rank}`,
+            url: `https://example.com/${rank}`,
+            rank,
+            dedupeKey: `https://example.com/${rank}`,
+            discoveryCommandId: commandRun.commandId,
+            raw: {},
+          }
+        })
+      },
+      buildDetailCommands(candidates) {
+        detailCandidateCount = candidates.length
+
+        return candidates.map((candidate) => ({
+          source: candidate.source,
+          sourceKey: 'test.detail',
+          argv: ['opencli', 'test', 'detail', candidate.url],
+          candidateId: candidate.candidateId,
+          targetRef: candidate.url,
+          contentType: candidate.contentType,
+        }))
+      },
+      normalizeItems({ taskId, candidates, detailRuns, createItemId }) {
+        return candidates.map((candidate) => {
+          const detailRun = detailRuns.find((entry) => entry.candidateId === candidate.candidateId)
+
+          return {
+            itemId: createItemId(),
+            taskId,
+            source: candidate.source,
+            sourceKey: candidate.sourceKey,
+            contentType: candidate.contentType,
+            title: candidate.title,
+            url: candidate.url,
+            articleContent: `${candidate.title} 正文内容 AI Agent `.repeat(20),
+            transcript: null,
+            detailStatus: 'succeeded',
+            discoveryCommandId: candidate.discoveryCommandId,
+            detailCommandIds: detailRun ? [detailRun.commandId] : [],
+            rawRefs: { candidate: candidate.raw },
+          }
+        })
+      },
+    }
+    const workflowRunner = createWorkflowRunner({
+      taskStore,
+      sourceCatalog,
+      planner: {
+        async plan() {
+          return {
+            focusTopic: 'AI Agent',
+            keywords: ['AI Agent 详情'],
+            sourcePlans: [
+              { sourceKey: 'test.search', keywords: ['AI Agent 详情'], discoveryLimit: 81 },
+            ],
+          }
+        },
+      },
+      evaluator: {
+        async evaluate() {
+          return {
+            isMatch: true,
+            score: 0.9,
+            problems: [],
+            keywordAdvice: [],
+            sourceAdvice: [],
+            retryReason: '',
+          }
+        },
+      },
+      resultValidator: createAcceptingResultValidator(),
+      commandExecutor: {
+        async execute() {
+          return { stdout: '[]', stderr: '', exitCode: 0 }
+        },
+      },
+      wikiCompiler: {
+        async compile() {
+          return {
+            pages: [
+              {
+                title: 'Index',
+                pageType: 'index',
+                summary: 'Index',
+                relativePath: 'index.md',
+                content: '# Index\n',
+              },
+            ],
+          }
+        },
+      },
+    })
+
+    await workflowRunner.runTask(taskRecord.taskId)
+
+    expect(detailCandidateCount).toBe(80)
+  })
+})
+
 test('workflow persists low-relevance detail items with quality flags', async () => {
   await withTempDir(async (dataDir) => {
     const taskStore = createTaskStore({
@@ -3055,7 +3184,7 @@ test('workflow compiles wiki with warnings when result validator times out after
   })
 })
 
-test('workflow retries planning after result validation rejects crawled items', async () => {
+test('workflow finalizes accepted items when result validation requests retry by default', async () => {
   await withTempDir(async (dataDir) => {
     const plannerCalls = []
     const validatorCalls = []
@@ -3190,30 +3319,25 @@ test('workflow retries planning after result validation rejects crawled items', 
 
     const nextTaskRecord = await taskStore.getTask(taskRecord.taskId)
 
-    expect(plannerCalls).toHaveLength(2)
-    expect(plannerCalls[1].feedback).toEqual(
-      expect.objectContaining({
-        retryReason: '抓取结果未覆盖产品发布维度',
-        retryKeywords: ['AI Agent 产品发布'],
-      })
+    expect(plannerCalls).toHaveLength(1)
+    expect(validatorCalls).toEqual([{ attempt: 1, itemCount: 1 }])
+    expect(nextTaskRecord.status).toBe('completed_with_errors')
+    expect(nextTaskRecord.retryCount).toBe(0)
+    expect(nextTaskRecord.errors).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'RESULT_VALIDATION_FAILED',
+          message: '抓取结果未覆盖产品发布维度',
+        }),
+      ])
     )
-    expect(validatorCalls).toEqual([
-      { attempt: 1, itemCount: 1 },
-      { attempt: 2, itemCount: 1 },
-    ])
-    expect(nextTaskRecord.status).toBe('completed')
-    expect(nextTaskRecord.retryCount).toBe(1)
-    expect(nextTaskRecord.resultValidationAttempts).toHaveLength(2)
+    expect(nextTaskRecord.resultValidationAttempts).toHaveLength(1)
     expect(nextTaskRecord.resultValidationAttempts[0]).toEqual(
       expect.objectContaining({
         decision: 'retry',
         retryReason: '抓取结果未覆盖产品发布维度',
-      })
-    )
-    expect(nextTaskRecord.resultValidationAttempts[1]).toEqual(
-      expect.objectContaining({
-        decision: 'accept',
-        satisfactionScore: 0.93,
+        retrySuppressed: true,
+        retrySuppressedReason: 'result_validation_retry_limit_exhausted',
       })
     )
     expect(nextTaskRecord.nodeHistory.map((entry) => entry.node)).toEqual(
@@ -3446,6 +3570,7 @@ test('workflow accumulates accepted detail items across result validation retrie
     }
     const workflowRunner = createWorkflowRunner({
       taskStore,
+      resultValidationRetryLimit: 1,
       sourceCatalog,
       planner: {
         async plan({ attempt }) {
@@ -3584,6 +3709,7 @@ test('workflow removes stale rejected decisions when the same url is accepted on
     })
     const workflowRunner = createWorkflowRunner({
       taskStore,
+      resultValidationRetryLimit: 1,
       sourceCatalog: {
         buildDiscoveryCommands(plan) {
           return [
